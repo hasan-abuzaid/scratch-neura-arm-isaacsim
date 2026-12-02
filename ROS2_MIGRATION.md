@@ -1,11 +1,11 @@
 # Windows/NeuraPy → ROS 2 migration
 
-This branch (`ros2`) ports Scratch Robot Blocks from **Windows + NeuraPy** to
+`main` is the ROS 2 version: it ports Scratch Robot Blocks from **Windows + NeuraPy** to
 **Ubuntu + ROS 2**. The Windows version is frozen and stays usable:
 
-| | Windows version | ROS 2 version (this branch) |
+| | Windows version | ROS 2 version |
 |---|---|---|
-| Git | tag `windows-neurapy-v1` (= `main` on 2 Dec 2026) | branch `ros2` |
+| Git | branch `windows-neurapy` (frozen, commit `63dd3ba`, 2 Dec 2026) | branch `main` |
 | PC | Windows lab PC | Ubuntu lab PC (`robotikag-Precision-5820-Tower`) |
 | OS | Windows | Ubuntu 22.04 |
 | Isaac Sim | 6.2 | 5.1.0 (6.2 needs NVIDIA driver ≥ 595.58; PC has 580.178) |
@@ -13,7 +13,7 @@ This branch (`ros2`) ports Scratch Robot Blocks from **Windows + NeuraPy** to
 | Robot connection | NeuraPy 5.1.105 (Python lib) | NEURA's official ROS 2 driver (`neura_ros2`, C++ comm stack) |
 | ROS | — | ROS 2 Humble |
 
-To go back to the Windows version: `git checkout windows-neurapy-v1`.
+To use the Windows version: `git checkout windows-neurapy`.
 
 ---
 
