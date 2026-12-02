@@ -4,6 +4,7 @@ The safety rules of the "Act on real" workflow live here, in one place:
   * REAL_SPEED_PERCENT / REAL_ACCEL_PERCENT / REAL_OVERRIDE: fixed, slow motion
   * REAL_BLOCK_TYPES: blocks allowed to reach the real arm in this version
   * START_POSE_TOLERANCE_DEG: how far the real arm may be from the validated start
+  * REAL_BACKEND: which connection drives the real arm - "ros" or "neurapy"
 """
 from __future__ import annotations
 
@@ -13,6 +14,13 @@ import os
 import sys
 from pathlib import Path
 from typing import Any, Iterable
+
+# Which connection drives the real arm:
+#   "ros"     - Ubuntu + NEURA's ROS 2 driver (ros_backend.py), see ROS2_MIGRATION.md
+#   "neurapy" - NeuraPy library (neurapy_backend.py), the Windows version
+REAL_BACKEND = "ros"
+ROS_SPEED_PERCENT = 25.0        # ROS: % of the datasheet max joint speed (times REAL_OVERRIDE)
+ROS_UNSUPPORTED_BLOCKS = {"initialize_gripper", "gripper"}   # real gripper over ROS: not yet
 
 REAL_ROBOT_IP = "192.168.2.13"
 REAL_SPEED_PERCENT = 50.0       # NeuraPy move_joint speed, % of max (manual p. 118)
@@ -77,10 +85,31 @@ def prepare_neurapy_import() -> None:
 
 
 def connect(ip: str = REAL_ROBOT_IP) -> Any:
-    """Open a NeuraPy connection. Blocks on the network: call from a worker thread."""
+    """Open a reading connection to the real arm (Sync, live mirror).
+    Blocks on the network: call from a worker thread."""
+    if REAL_BACKEND == "ros":
+        from .ros_backend import RosReader
+        return RosReader()
     prepare_neurapy_import()
     from neurapy.robot import Robot
     return Robot(socket_address=ip)
+
+
+def make_backend(connection: Any, axis_names: tuple[str, ...]) -> Any:
+    """Command backend for "Act on real" - RosBackend or NeuraPyBackend, same methods."""
+    if REAL_BACKEND == "ros":
+        from .ros_backend import RosBackend
+        return RosBackend(joint_names=tuple(axis_names), speed_percent=ROS_SPEED_PERCENT,
+                          override=REAL_OVERRIDE)
+    from .neurapy_backend import NeuraPyBackend
+    return NeuraPyBackend(connection, speed_percent=REAL_SPEED_PERCENT,
+                          acceleration_percent=REAL_ACCEL_PERCENT, override=REAL_OVERRIDE)
+
+
+def describe_backend() -> str:
+    if REAL_BACKEND == "ros":
+        return f"ROS 2, speed {ROS_SPEED_PERCENT:g} % of datasheet max, override {REAL_OVERRIDE:g}"
+    return f"NeuraPy, speed {REAL_SPEED_PERCENT:g} %, override {REAL_OVERRIDE:g}"
 
 
 def program_fingerprint(blocks: Iterable[Any]) -> str:
@@ -90,7 +119,8 @@ def program_fingerprint(blocks: Iterable[Any]) -> str:
 
 
 def unsupported_blocks(blocks: Iterable[Any]) -> list[str]:
-    return sorted({block.type for block in blocks if block.type not in REAL_BLOCK_TYPES})
+    allowed = REAL_BLOCK_TYPES - (ROS_UNSUPPORTED_BLOCKS if REAL_BACKEND == "ros" else set())
+    return sorted({block.type for block in blocks if block.type not in allowed})
 
 
 def max_deviation_deg(a: list[float], b: list[float]) -> float:

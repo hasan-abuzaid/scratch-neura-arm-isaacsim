@@ -104,7 +104,22 @@ ROS 2:    blocks UI → runner.py → RosBackend     → ROS 2 → neura_driver 
 
 ---
 
-## 4. Prototype
+## 4. How the ROS backend works (`ros_backend.py`)
+
+- One ROS node per Isaac process (`scratch_blocks_ros_backend`), spun in a background thread.
+- **Reading:** `/joint_states`, matched by name, must be fresh (< 0.5 s).
+- **Moving:** publishes a `JointTrajectory` to `/joint_trajectory_arm_controller/joint_trajectory`.
+  Segment times come from the datasheet max speeds × `ROS_SPEED_PERCENT` (25 %) × `REAL_OVERRIDE`,
+  ×1.5 so cubic peaks stay under the limit. Single moves and WAVE stop smoothly at each point;
+  MOVE LINEAR paths pass through their points without stopping.
+- **Safety:** joint range checked before sending (nothing moves if any point is outside);
+  arrival verified from `/joint_states` (0.5°); if the arm hasn't arrived within the planned
+  time + 3 s, it is told to hold where it is and the run stops with an error
+  (with a C++-interface hint if it didn't move at all).
+- **Not in ROS mode yet:** real gripper (INIT GRIPPER / GRIPPER blocks are refused before moving).
+- Switch back to NeuraPy: `REAL_BACKEND = "neurapy"` in `real_robot.py`.
+
+## 5. Prototype
 
 `ros/prototype/ros_blocks.py` — the Script Editor engine proven on the real arm
 on 2 Dec 2026: read pose from `/joint_states`, limit/speed checks against the
@@ -113,15 +128,15 @@ background with `stop_program()`. It is the reference for `ros_backend.py`.
 
 ---
 
-## 5. Plan / status
+## 6. Plan / status
 
 | # | Step | Status |
 |---|---|---|
 | 0 | Driver connects, `/joint_states`, RViz, Isaac twin via Action Graph | ✅ 2 Dec |
 | 0 | Real arm moves from ROS (CLI, Script Editor, async runner with stop) | ✅ 2 Dec |
-| 1 | Extension loads in Isaac Sim 5.1 on Ubuntu (simulation only) | ☐ |
-| 2 | `ros_backend.py`: `RosReader` + `RosBackend` (joint moves, paths, verify) | ☐ |
-| 3 | `REAL_BACKEND` switch in `real_robot.py`; `extension.py` builds the backend from it | ☐ |
+| 1 | Extension loads in Isaac Sim 5.1 on Ubuntu (simulation only) | ✅ 2 Dec (loads, runs blocks in sim) |
+| 2 | `ros_backend.py`: `RosReader` + `RosBackend` (joint moves, paths, wave, verify) | written + offline test (`tests/test_ros_backend.py`), not lab-tested |
+| 3 | `REAL_BACKEND` switch in `real_robot.py`; `extension.py` builds the backend from it | done (default `"ros"`), not lab-tested |
 | 4 | Lab test: Sync → SINGLE JOINT → MOVE ALL → REPEAT → MOVE LINEAR on the real arm | ☐ |
 | 5 | Gripper via OnRobot ROS driver | ☐ |
 | 6 | MoveIt (`neura_moveit`): collision objects (table), planned moves | ☐ |

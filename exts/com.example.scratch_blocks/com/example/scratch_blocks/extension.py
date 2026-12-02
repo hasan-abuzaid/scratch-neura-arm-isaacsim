@@ -3035,7 +3035,6 @@ class ScratchBlocksWindow(ui.Window):
 
     async def _act_async(self, blocks: list[ProgramBlock]) -> None:
         from . import real_robot
-        from .neurapy_backend import NeuraPyBackend
         from .real_arm_mirror import RealArmMirror
         self._real_busy = True
         started = False
@@ -3051,11 +3050,8 @@ class ScratchBlocksWindow(ui.Window):
                                  "Sync and Run again")
                 return
             commander = await asyncio.to_thread(real_robot.connect)   # separate command connection
-            backend = NeuraPyBackend(commander,
-                                     speed_percent=real_robot.REAL_SPEED_PERCENT,
-                                     acceleration_percent=real_robot.REAL_ACCEL_PERCENT,
-                                     override=real_robot.REAL_OVERRIDE)
             axis_names = tuple(self._sim_arm.dof_names)
+            backend = real_robot.make_backend(commander, axis_names)
             self._sim_gripper_target = None
             self._mirror = RealArmMirror(self._real_reader, self._sim_arm,
                                          after_apply=self._reapply_sim_gripper)
@@ -3067,8 +3063,7 @@ class ScratchBlocksWindow(ui.Window):
             if not started:
                 self._set_status("Could not start the real run")
             else:
-                print("[Scratch Blocks][real] acting on the REAL robot "
-                      f"(speed {real_robot.REAL_SPEED_PERCENT:g} %, override {real_robot.REAL_OVERRIDE:g})")
+                print(f"[Scratch Blocks][real] acting on the REAL robot ({real_robot.describe_backend()})")
                 self._refresh_canvas()
         except Exception as error:
             self._set_status(f"Act failed before moving: {error}")
