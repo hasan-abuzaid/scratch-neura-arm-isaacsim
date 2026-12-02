@@ -39,11 +39,16 @@ import numpy as np
 
 class RealArmMirror:
     def __init__(self, real_robot: Any, sim_arm: Any, rate_hz: float = 30.0,
-                 next_frame: Callable[[], Awaitable[None]] | None = None) -> None:
+                 next_frame: Callable[[], Awaitable[None]] | None = None,
+                 after_apply: Callable[[], None] | None = None) -> None:
         self._robot = real_robot          # NeuraPy Robot (real arm)
         self._sim = sim_arm               # Isaac Sim SingleArticulation (3D arm)
         self._period = 1.0 / float(rate_hz)
         self._next_frame = next_frame     # injectable for tests; Isaac frame by default
+        # Called right after every arm update. Setting the arm joints resets the
+        # drive targets of all other joints (e.g. a mounted gripper) to their
+        # current position, so the caller re-applies its gripper target here.
+        self._after_apply = after_apply
 
         self._lock = threading.Lock()     # guards the four fields below
         self._latest: list[float] | None = None
@@ -124,4 +129,10 @@ class RealArmMirror:
             target = np.array(angles)
             self._sim.set_joint_positions(target)                                 # IS
             self._sim.apply_action(ArticulationAction(joint_positions=target))    # GOES
+            if self._after_apply is not None:
+                try:
+                    self._after_apply()
+                except Exception as error:     # the gripper view must never stop the mirror
+                    with self._lock:
+                        self._last_error = f"after_apply: {type(error).__name__}: {error}"
             self._applied_time = stamp

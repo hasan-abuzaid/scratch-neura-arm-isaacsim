@@ -179,6 +179,7 @@
   "grippers": {
     "onrobot_2fg7": {
       "label": "OnRobot 2FG7 parallel gripper",
+      "mount_yaw_degrees": 0,
       "joint_names": [
         "finger_stroke"
       ],

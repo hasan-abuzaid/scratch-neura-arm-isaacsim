@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import math
 import os
 import time
 from typing import Any, Callable
+from uuid import uuid4
 
 import carb.tokens
 import carb.input
@@ -182,6 +184,7 @@ class ScratchBlocksWindow(ui.Window):
         self._open_menu_widget = None
         self._project_name_model = ui.SimpleStringModel("my_program")
         self._projects_dir = self._load_projects_dir()
+        self._positions = self._load_positions()
         self._folder_window = None
         # Dropdown labels on blocks, updated in place instead of rebuilding.
         self._joint_labels: dict[str, Any] = {}
@@ -220,6 +223,18 @@ class ScratchBlocksWindow(ui.Window):
         self._canvas_stack = None
         self._block_images: dict[str, Any] = {}
         self._mouse_scale: tuple[float, float] | None = None
+        # Copy / paste: copied blocks as plain data (independent of later edits).
+        self._clipboard: list[dict[str, Any]] = []
+        # Saved robot positions (name -> joint angles in degrees), shared by all programs.
+        self._positions: dict[str, dict] = {}
+        self._positions_frame = None
+        self._position_name_model = ui.SimpleStringModel("")
+        self._position_menu = None
+        self._canvas_scroll = None
+        self._paste_count = 0
+        self._key_sub = None
+        self._keyboard = None
+        self._subscribe_keyboard()
         self.frame.set_build_fn(self._build_ui)
 
     def destroy(self) -> None:
@@ -248,6 +263,7 @@ class ScratchBlocksWindow(ui.Window):
         if self._parameter_window is not None:
             self._parameter_window.visible = False
             self._parameter_window = None
+        self._unsubscribe_keyboard()
         super().destroy()
 
     def _build_ui(self) -> None:
@@ -259,14 +275,17 @@ class ScratchBlocksWindow(ui.Window):
                     with ui.HStack(height=22):
                         ui.Label("WORKSPACE", width=100, style={"font_size": 15})
                         ui.Label("drag blocks by their title  ·  drag on empty space to select  ·  "
-                                 "Ctrl + wheel to zoom", style={"color": TEXT_MUTED, "font_size": 13})
+                                 "click a block to select (Ctrl+click adds)  ·  Ctrl+C / Ctrl+V copy & paste at the mouse  ·  "
+                                 "Ctrl + wheel to zoom",
+                                 style={"color": TEXT_MUTED, "font_size": 13})
                     with ui.ZStack():
                         ui.Rectangle(style={"background_color": PANEL_BORDER, "border_radius": 6})
-                        with ui.ScrollingFrame(
+                        self._canvas_scroll = ui.ScrollingFrame(
                             horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_AS_NEEDED,
                             vertical_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_AS_NEEDED,
                             style={"background_color": WHITEBOARD},
-                        ):
+                        )
+                        with self._canvas_scroll:
                             self._canvas_frame = ui.Frame()
                             self._canvas_frame.set_build_fn(self._build_canvas)
             self._build_status_bar()
@@ -321,6 +340,13 @@ class ScratchBlocksWindow(ui.Window):
                                   tooltip="Save to the projects folder (change it under Open)")
                 self._tool_button("Open", self._open_menu, 56, tooltip="Open a saved project")
                 self._tool_button("Clear", self._clear, 56, tooltip="Remove all blocks")
+                self._group_divider()
+                self._group_label("EDIT")
+                self._tool_button("Copy", self._copy_selection, 56,
+                                  tooltip="Copy the selected blocks (Ctrl+C)")
+                self._tool_button("Paste", self._paste_clipboard, 56,
+                                  tooltip="Paste copied blocks (Ctrl+V):\n"
+                                          "after the selected block(s), or as a free stack if nothing is selected")
                 ui.Spacer()
                 self._group_label("ZOOM")
                 self._tool_button("−", lambda: self._change_zoom(-ZOOM_STEP), 30)
@@ -363,6 +389,7 @@ class ScratchBlocksWindow(ui.Window):
                     style={"background_color": PANEL_BG},
                 ):
                     with ui.VStack(spacing=6, height=0):
+                        self._build_positions_section()
                         for category, items in self.LIBRARY:
                             with ui.HStack(height=24, spacing=6):
                                 ui.Rectangle(width=4, style={"background_color": CATEGORY_COLORS[category],
@@ -831,8 +858,12 @@ class ScratchBlocksWindow(ui.Window):
         surface = self._canvas_surface
         origin_x = float(surface.screen_position_x) if surface is not None else 0.0
         origin_y = float(surface.screen_position_y) if surface is not None else 0.0
-        if self._point_on_block((float(x) - origin_x) / self._zoom,
-                                (float(y) - origin_y) / self._zoom):
+        lx, ly = (float(x) - origin_x) / self._zoom, (float(y) - origin_y) / self._zoom
+        if self._point_on_block(lx, ly):
+            # A press on a block selects it (the drag handle still moves it).
+            clicked = self._block_at(lx, ly)
+            if clicked is not None:
+                self._click_select(clicked, modifiers)
             return
         self._remember_press(x, y)  # press point in ui and raw mouse pixels
         if self._press is None:
@@ -869,6 +900,69 @@ class ScratchBlocksWindow(ui.Window):
                         and block.y + HANDLE_TOP <= ly <= end.y + HANDLE_TOP + HANDLE_HEIGHT:
                     return True
         return False
+
+    def _block_at(self, lx: float, ly: float) -> str | None:
+        """Block under a logical canvas point (END REPEAT arm or C bar -> its REPEAT)."""
+        def owner(block: ProgramBlock) -> str:
+            if block.type != "end_repeat":
+                return block.id
+            for other in self._program.blocks.values():
+                if other.type == "repeat":
+                    end = self._program.matching_end(other.id)
+                    if end is not None and end.id == block.id:
+                        return other.id
+            return block.id
+        for block in self._program.blocks.values():
+            left, right = block.x, block.x + self._width_for_block(block)
+            top, bottom = block.y + HANDLE_TOP, block.y + HANDLE_TOP + HANDLE_HEIGHT
+            if left <= lx <= right and top <= ly <= bottom:
+                return owner(block)
+        for block in self._program.blocks.values():
+            if block.type == "repeat":
+                end = self._program.matching_end(block.id)
+                if end is not None and block.x <= lx <= block.x + REPEAT_INDENT \
+                        and block.y + HANDLE_TOP <= ly <= end.y + HANDLE_TOP + HANDLE_HEIGHT:
+                    return block.id
+        return None
+
+    def _click_select(self, block_id: str, modifiers: Any) -> None:
+        """Click: select only this block. Ctrl+click: add/remove it.
+        A plain click on a block that is already part of a selection keeps the
+        selection, so the whole group can still be dragged."""
+        try:
+            ctrl = self._has_control_modifier(modifiers)
+        except (TypeError, ValueError):
+            ctrl = False
+        if ctrl:
+            self._set_selection(self._selected ^ {block_id})
+        elif block_id not in self._selected:
+            self._set_selection({block_id})
+        else:
+            return
+        count = len(self._selected)
+        self._set_status(f"{count} block(s) selected - Ctrl+C copies, Ctrl+V pastes at the mouse"
+                         if count else "Selection cleared")
+
+    def _mouse_canvas_position(self) -> tuple[float, float] | None:
+        """Mouse position in logical canvas coordinates, or None if the mouse
+        is not over the visible workspace."""
+        raw = self._carb_mouse_pixels()
+        surface = self._canvas_surface
+        if raw is None or surface is None:
+            return None
+        sx, sy = self._mouse_scale or (self._pixels_per_ui_unit(),) * 2
+        ux, uy = raw[0] / sx, raw[1] / sy
+        view = self._canvas_scroll
+        try:
+            if view is not None:
+                vx, vy = float(view.screen_position_x), float(view.screen_position_y)
+                vw, vh = float(view.computed_width), float(view.computed_height)
+                if not (vx <= ux <= vx + vw and vy <= uy <= vy + vh):
+                    return None
+            return ((ux - float(surface.screen_position_x)) / self._zoom,
+                    (uy - float(surface.screen_position_y)) / self._zoom)
+        except Exception:
+            return None
 
     def _mouse_ui_position(self) -> tuple[float, float] | None:
         """Current mouse position in omni.ui coordinates, from the stored press."""
@@ -1021,7 +1115,10 @@ class ScratchBlocksWindow(ui.Window):
         values = {name: old.get(name, 0.0) for name in names}
         # Keep the original value representation for compatibility with the runner.
         if names and list(old) != names and not self._runner.is_running:
+            position = block.value.get("position") if isinstance(block.value, dict) else None
             block.value = {"targets": ", ".join(f"{name}={value:g}" for name, value in values.items())}
+            if position:
+                block.value["position"] = position
         return values
 
     def _width_for_block(self, block: ProgramBlock) -> float:
@@ -1207,7 +1304,7 @@ class ScratchBlocksWindow(ui.Window):
                             "initialize_gripper": "INIT GRIPPER",
                             "robot_properties": "ROBOT PROPERTIES",
                             "set_speed": "SPEED °/s",
-                            "move_all_joints": "MOVE ALL JOINTS",
+                            "move_all_joints": self._move_all_title(block),
                             "move_joint": "SINGLE JOINT",
                             "move_linear": "MOVE LINEAR",
                             "move_relative": "MOVE RELATIVE",
@@ -2198,10 +2295,13 @@ class ScratchBlocksWindow(ui.Window):
                                "'grippers' section of robot_profiles.json")
         if old["gripper_path"] and old["gripper_path"] != selection:
             gm.unmount(stage, old["gripper_path"])
-        summary = gm.mount(stage, arm["robot_path"], selection, self._cached_profile(arm["profile"]))
+        yaw = float(profiles.get(profile, {}).get("mount_yaw_degrees", 0.0))
+        summary = gm.mount(stage, arm["robot_path"], selection, self._cached_profile(arm["profile"]),
+                           yaw_degrees=yaw)
         block.value = {"gripper_path": selection, "profile": profile}
         flange = summary["flange"].rsplit("/", 1)[-1]
-        return (f"INIT GRIPPER: {selection} mounted on {arm['robot_path']} at {flange} "
+        turned = f", turned {yaw:g} deg about the tool axis" if yaw else ""
+        return (f"INIT GRIPPER: {selection} mounted on {arm['robot_path']} at {flange}{turned} "
                 f"(profile {profile}) - press Play to use it")
 
     def _remount_grippers(self) -> None:
@@ -2462,6 +2562,8 @@ class ScratchBlocksWindow(ui.Window):
     def _materialize_drop(self, action: str, value: str, x: float, y: float) -> ProgramBlock:
         if action == "new" and value in SUPPORTED_BLOCKS:
             return self._program.add(value, x, y)
+        if action == "pos":
+            return self._new_position_block(value, x, y)
         if action == "move":
             block = self._program.get(value)
             self._program.move_stack(block.id, x, y)
@@ -2733,7 +2835,7 @@ class ScratchBlocksWindow(ui.Window):
             self._set_status("Real robot is busy")
             return
         self._prepare_validation(blocks)
-        if not self._runner.start(blocks):
+        if not self._runner.start(blocks, validation=self._pending_validation is not None):
             self._set_status("Already running")
             return
         # Rebuild once so drag handles are locked while the program runs.
@@ -2839,6 +2941,18 @@ class ScratchBlocksWindow(ui.Window):
         if teleport:
             articulation.set_joint_positions(target, joint_indices=indices)
         articulation.apply_action(ArticulationAction(joint_positions=target, joint_indices=indices))
+        # Remembered so the real-run mirror can re-apply it after every arm update.
+        self._sim_gripper_target = (articulation, indices, target)
+
+    def _reapply_sim_gripper(self) -> None:
+        """Mirror callback: keep the simulated gripper heading to its last target
+        (moving the arm joints resets the other joints' drive targets)."""
+        from isaacsim.core.utils.types import ArticulationAction
+        remembered = getattr(self, "_sim_gripper_target", None)
+        if remembered is None:
+            return
+        articulation, indices, target = remembered
+        articulation.apply_action(ArticulationAction(joint_positions=target, joint_indices=indices))
 
     def _mirror_real_gripper(self, action: str) -> None:
         """Runner callback: the real gripper was just commanded -> sim follows."""
@@ -2888,7 +3002,8 @@ class ScratchBlocksWindow(ui.Window):
             return
         if succeeded and self._pending_validation is not None:
             self._validation = self._pending_validation
-            self._set_status("VALIDATED in simulation - 'Act on real' is unlocked")
+            self._set_status("VALIDATED in simulation (every REPEAT checked once) - "
+                             "'Act on real' is unlocked and runs all repetitions")
         self._pending_validation = None
         self._update_act_button()
 
@@ -2941,7 +3056,9 @@ class ScratchBlocksWindow(ui.Window):
                                      acceleration_percent=real_robot.REAL_ACCEL_PERCENT,
                                      override=real_robot.REAL_OVERRIDE)
             axis_names = tuple(self._sim_arm.dof_names)
-            self._mirror = RealArmMirror(self._real_reader, self._sim_arm)
+            self._sim_gripper_target = None
+            self._mirror = RealArmMirror(self._real_reader, self._sim_arm,
+                                         after_apply=self._reapply_sim_gripper)
             self._mirror.start()
             # One validation = one real run. Afterwards: Sync + Run again.
             self._validation = None
@@ -3093,6 +3210,370 @@ class ScratchBlocksWindow(ui.Window):
             for index, block in enumerate(blocks, start=1):
                 print(f"[Scratch Blocks]   {index}: {block.type.upper()} {block.value}")
         return blocks
+
+    # ------------------------------------------------------------------
+    # Saved positions: teach a pose once, use it in any program
+    # ------------------------------------------------------------------
+    def _positions_path(self) -> str:
+        return os.path.join(self._projects_dir, "positions.json")
+
+    def _load_positions(self) -> dict[str, dict]:
+        try:
+            with open(self._positions_path(), "r", encoding="utf-8") as stream:
+                data = json.load(stream)
+            positions = data.get("positions", {}) if isinstance(data, dict) else {}
+            return {str(name): entry for name, entry in positions.items()
+                    if isinstance(entry, dict) and isinstance(entry.get("joints"), dict)}
+        except FileNotFoundError:
+            return {}
+        except Exception as error:
+            print(f"[Scratch Blocks][positions] could not read {self._positions_path()}: {error}")
+            return {}
+
+    def _write_positions(self) -> None:
+        os.makedirs(self._projects_dir, exist_ok=True)
+        path = self._positions_path()
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "positions": self._positions}, stream, indent=2)
+        os.replace(temporary, path)   # never leaves a half-written file
+
+    @staticmethod
+    def _clean_position_name(text: str) -> str:
+        allowed = "".join(c if (c.isalnum() or c in "_-") else "_" for c in str(text).strip())
+        return allowed.strip("_")[:24]
+
+    def _position_targets_text(self, name: str) -> str:
+        joints = self._positions[name]["joints"]
+        return ", ".join(f"{joint}={round(float(deg), 2):g}" for joint, deg in joints.items())
+
+    def _move_all_title(self, block: ProgramBlock) -> str:
+        name = block.value.get("position") if isinstance(block.value, dict) else None
+        return f"POS {name}"[:15] if name else "MOVE ALL JOINTS"
+
+    def _build_positions_section(self) -> None:
+        with ui.HStack(height=24, spacing=6):
+            ui.Rectangle(width=4, style={"background_color": 0xFF2FB8E8, "border_radius": 2})
+            ui.Label("POSITIONS", style={"color": TEXT_MUTED, "font_size": 12})
+        with ui.HStack(height=28, spacing=4):
+            ui.StringField(self._position_name_model, width=ui.Pixel(TEMPLATE_WIDTH - 104),
+                           tooltip="Name for the position (letters, digits, _ and -)")
+            ui.Button("Save pose", width=100, height=28, clicked_fn=self._save_position,
+                      tooltip="Save the robot's current joint angles under this name.\n"
+                              "Simulation playing; after Sync this is the REAL robot's pose.\n"
+                              "Saving an existing name updates every block that uses it.",
+                      style=self._button_style(BTN_REAL))
+        self._positions_frame = ui.Frame(height=0)
+        self._positions_frame.set_build_fn(self._build_position_templates)
+        ui.Spacer(height=4)
+
+    def _build_position_templates(self) -> None:
+        with ui.VStack(spacing=6, height=0):
+            if not self._positions:
+                ui.Label("no saved positions yet", height=18,
+                         style={"color": TEXT_MUTED, "font_size": 12})
+                return
+            for name in sorted(self._positions):
+                self._build_position_template(name)
+
+    def _build_position_template(self, name: str) -> None:
+        key = f"pos:{name}"
+        payload = lambda n=name: f"{DRAG_PREFIX}pos:{n}"
+        degrees = ", ".join(f"{float(v):.1f}" for v in self._positions[name]["joints"].values())
+        template = ui.ZStack(
+            width=ui.Pixel(TEMPLATE_WIDTH), height=ui.Pixel(TEMPLATE_HEIGHT),
+            drag_fn=payload,
+            tooltip=f"{name}: {degrees} deg\nDrag into the program - right-click for more",
+            mouse_pressed_fn=lambda x, y, button, modifier, n=name, k=key:
+                self._position_template_pressed(x, y, button, n, k),
+        )
+        self._templates[key] = template
+        with template:
+            ui.Image(os.path.join(self._asset_dir, "move_joint_block.svg"),
+                     width=ui.Pixel(260), height=ui.Pixel(38),
+                     fill_policy=ui.FillPolicy.STRETCH, drag_fn=payload)
+            ui.Label(f"Move to  {name}", alignment=ui.Alignment.CENTER, drag_fn=payload,
+                     style={"color": 0xFFFFFFFF, "font_size": 13})
+
+    def _position_template_pressed(self, x: float, y: float, button: int, name: str, key: str) -> None:
+        if int(button) == 1:                      # right-click: menu
+            asyncio.ensure_future(self._show_position_menu_next_frame(name))
+            return
+        self._remember_template_anchor(x, y, key)  # left: start a drag like a normal block
+
+    async def _show_position_menu_next_frame(self, name: str) -> None:
+        import omni.kit.app
+        await omni.kit.app.get_app().next_update_async()
+        self._position_menu = ui.Menu(f"Position {name}")
+        with self._position_menu:
+            ui.MenuItem("Insert after selected block",
+                        triggered_fn=lambda n=name: self._insert_position_block(n))
+            ui.MenuItem("Update with current robot pose",
+                        triggered_fn=lambda n=name: self._save_position(n))
+            ui.Separator()
+            ui.MenuItem("Delete position", triggered_fn=lambda n=name: self._delete_position(n))
+        self._position_menu.show()
+
+    def _position_value(self, name: str) -> dict:
+        if name not in self._positions:
+            raise ValueError(f"Position '{name}' is not saved")
+        return {"targets": self._position_targets_text(name), "position": name}
+
+    def _new_position_block(self, name: str, x: float, y: float) -> ProgramBlock:
+        block = self._program.add("move_all_joints", x, y)
+        block.value = self._position_value(name)
+        return block
+
+    def _insert_position_block(self, name: str) -> None:
+        if self._runner.is_running:
+            return
+        try:
+            selection = self._ordered_selection()
+            if selection:
+                target = self._program.get(selection[-1])
+                block = self._new_position_block(name, target.x, target.y + BLOCK_STEP)
+                self._program.connect_after(target.id, block.id)
+                where = f"after {self._block_name(target.id)}"
+            else:
+                block = self._new_position_block(name, START_X + 40.0, START_Y + 400.0)
+                where = "as a free block - drag it into the program"
+            self._set_selection({block.id})
+            self._set_status(f"Position '{name}' inserted {where}")
+        except Exception as error:
+            self._set_status(f"Insert position failed: {error}")
+        self._refresh_canvas()
+
+    def _save_position(self, name: str | None = None) -> None:
+        """Save the simulated arm's current joint angles (= real arm right after Sync)."""
+        if self._runner.is_running:
+            self._set_status("Save pose: wait until the current run has finished")
+            return
+        name = self._clean_position_name(name if name is not None
+                                         else self._position_name_model.get_value_as_string())
+        if not name:
+            index = 1
+            while f"P{index}" in self._positions:
+                index += 1
+            name = f"P{index}"
+        try:
+            arm = self._find_sim_arm()            # needs Play and an INIT ROBOT block
+            angles = [float(a) for a in arm.get_joint_positions()]
+            names = list(arm.dof_names)
+            if len(angles) != len(names) or not all(math.isfinite(a) for a in angles):
+                raise RuntimeError("invalid joint readback")
+        except Exception as error:
+            self._set_status(f"Save pose failed: {error}")
+            return
+        existed = name in self._positions
+        self._positions[name] = {
+            "joints": {joint: round(math.degrees(angle), 2) for joint, angle in zip(names, angles)},
+            "robot": next((validate_initialize_parameters(b.value)["robot_path"]
+                           for b in self._program.execution_blocks() if b.type == "initialize_robot"), ""),
+            "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        try:
+            self._write_positions()
+        except Exception as error:
+            self._set_status(f"Save pose failed: could not write {self._positions_path()}: {error}")
+            return
+        # Blocks that use this position follow the new angles.
+        updated = 0
+        for block in self._program.blocks.values():
+            if block.type == "move_all_joints" and isinstance(block.value, dict) \
+                    and block.value.get("position") == name:
+                block.value = self._position_value(name)
+                updated += 1
+        if updated:
+            self._invalidate()   # the program changed: simulate again before acting on real
+        self._position_name_model.set_value("")
+        degrees = ", ".join(f"{v:.1f}" for v in self._positions[name]["joints"].values())
+        self._set_status(f"Position '{name}' {'updated' if existed else 'saved'}: {degrees} deg"
+                         + (f" - {updated} block(s) updated" if updated else ""))
+        print(f"[Scratch Blocks][positions] {name}: {self._positions[name]['joints']}")
+        if self._positions_frame is not None:
+            self._positions_frame.rebuild()
+        self._refresh_canvas()
+
+    def _delete_position(self, name: str) -> None:
+        if name not in self._positions:
+            return
+        del self._positions[name]
+        try:
+            self._write_positions()
+        except Exception as error:
+            self._set_status(f"Delete failed: {error}")
+            return
+        # Blocks keep their angles but are no longer linked to the deleted name.
+        for block in self._program.blocks.values():
+            if block.type == "move_all_joints" and isinstance(block.value, dict) \
+                    and block.value.get("position") == name:
+                block.value = {"targets": block.value.get("targets", "")}
+        self._set_status(f"Position '{name}' deleted (blocks keep their angles)")
+        if self._positions_frame is not None:
+            self._positions_frame.rebuild()
+        self._refresh_canvas()
+
+    # ------------------------------------------------------------------
+    # Copy / paste of selected blocks
+    # ------------------------------------------------------------------
+    def _subscribe_keyboard(self) -> None:
+        """Ctrl+C / Ctrl+V while the Scratch window has focus."""
+        try:
+            import omni.appwindow
+            self._keyboard = omni.appwindow.get_default_app_window().get_keyboard()
+            self._key_sub = carb.input.acquire_input_interface().subscribe_to_keyboard_events(
+                self._keyboard, self._on_keyboard_event)
+        except Exception as error:
+            self._key_sub = None
+            print(f"[Scratch Blocks][copy] keyboard shortcuts unavailable ({error}); use Copy/Paste buttons")
+
+    def _unsubscribe_keyboard(self) -> None:
+        if self._key_sub is not None and self._keyboard is not None:
+            try:
+                carb.input.acquire_input_interface().unsubscribe_to_keyboard_events(
+                    self._keyboard, self._key_sub)
+            except Exception:
+                pass
+        self._key_sub = None
+        self._keyboard = None
+
+    def _on_keyboard_event(self, event: Any, *_args: Any) -> bool:
+        try:
+            if event.type != carb.input.KeyboardEventType.KEY_PRESS:
+                return True
+            if not self._has_control_modifier(event.modifiers):
+                return True
+            if not getattr(self, "focused", False) or not self.visible:
+                return True   # shortcuts only while this window is focused
+            if event.input == carb.input.KeyboardInput.C:
+                if self._selected:   # Ctrl+C with no block selection: leave it to text fields
+                    self._copy_selection()
+            elif event.input == carb.input.KeyboardInput.V:
+                if self._clipboard:
+                    # Never rebuild the canvas inside the input callback.
+                    asyncio.ensure_future(self._paste_next_frame(at_mouse=True))
+        except Exception as error:
+            print(f"[Scratch Blocks][copy] shortcut failed: {error}")
+        return True
+
+    async def _paste_next_frame(self, at_mouse: bool = False) -> None:
+        import omni.kit.app
+        await omni.kit.app.get_app().next_update_async()
+        self._paste_clipboard(at_mouse=at_mouse)
+
+    def _program_order(self) -> dict[str, int]:
+        """Position of every block: START chain first, then free stacks top to bottom."""
+        roots: list[str] = []
+        if self._program.start_next is not None:
+            roots.append(self._program.start_next)
+        free = sorted((b for b in self._program.blocks.values() if b.parent_id is None),
+                      key=lambda b: (b.y, b.x))
+        roots.extend(b.id for b in free)
+        order: dict[str, int] = {}
+        for root in roots:
+            for block_id in self._program.chain_ids(root):
+                order.setdefault(block_id, len(order))
+        return order
+
+    def _ordered_selection(self) -> list[str]:
+        """Selected blocks in program order. A selected REPEAT brings its whole
+        C (contents and END REPEAT) so pasted loops are always complete."""
+        ids = {b for b in self._selected
+               if b in self._program.blocks and self._program.get(b).type != "end_repeat"}
+        for block_id in list(ids):
+            if self._program.get(block_id).type == "repeat":
+                end = self._program.matching_end(block_id)
+                if end is not None:
+                    for inner in self._program.chain_ids(block_id):
+                        ids.add(inner)
+                        if inner == end.id:
+                            break
+        order = self._program_order()
+        return sorted(ids, key=lambda b: order.get(b, len(order)))
+
+    def _copy_selection(self) -> None:
+        if self._runner.is_running:
+            return
+        ids = self._ordered_selection()
+        if not ids:
+            self._set_status("Copy: nothing selected - drag on empty space to select blocks")
+            return
+        self._clipboard = [
+            {"type": self._program.get(b).type,
+             "value": copy.deepcopy(self._program.get(b).value),
+             "x": self._program.get(b).x,
+             "y": self._program.get(b).y}
+            for b in ids
+        ]
+        self._paste_count = 0
+        self._set_status(f"Copied {len(ids)} block(s) - Ctrl+V pastes after the selection")
+        print(f"[Scratch Blocks][copy] {len(ids)} block(s): {[d['type'] for d in self._clipboard]}")
+
+    def _paste_clipboard(self, at_mouse: bool = False) -> None:
+        """Paste copied blocks.
+
+        at_mouse (Ctrl+V): the first pasted block goes where the mouse is and
+        snaps into a program exactly like a dropped block; otherwise it stays
+        there as a free stack. Without the mouse over the workspace (or from
+        the Paste button) it goes after the selection, or offset as a free stack.
+        """
+        if self._runner.is_running:
+            return
+        if not self._clipboard:
+            self._set_status("Paste: nothing copied yet")
+            return
+        try:
+            # Fresh blocks with new ids, chained in the copied order.
+            new_blocks: list[ProgramBlock] = []
+            for data in self._clipboard:
+                block = ProgramBlock(str(uuid4()), data["type"], copy.deepcopy(data["value"]),
+                                     float(data["x"]), float(data["y"]))
+                if new_blocks:
+                    block.parent_id = new_blocks[-1].id
+                    new_blocks[-1].next_id = block.id
+                new_blocks.append(block)
+            for block in new_blocks:
+                self._program.blocks[block.id] = block
+            first = new_blocks[0]
+
+            mouse = self._mouse_canvas_position() if at_mouse else None
+            selection = self._ordered_selection()
+            if mouse is not None:
+                # Grab point: a little into the block's title, like dragging it.
+                x = max(0.0, min(CANVAS_WIDTH - BLOCK_WIDTH, mouse[0] - 20.0))
+                y = max(0.0, min(CANVAS_HEIGHT - BLOCK_HEIGHT,
+                                 mouse[1] - (HANDLE_TOP + HANDLE_HEIGHT / 2.0)))
+                first.x, first.y = x, y
+                insertion = self._nearest_insertion(x, y, first.id)
+                if insertion is not None:
+                    mode, target_id = insertion
+                    if mode == "before":
+                        self._program.connect_before(target_id, first.id)
+                    else:
+                        self._program.connect_after(target_id, first.id)
+                    where = f"at the mouse, connected {mode} {self._block_name(target_id)}"
+                else:
+                    where = "at the mouse as a free stack"
+            elif selection:
+                # Target: right after the last selected block (inside a REPEAT if it sits there).
+                target_id = selection[-1]
+                self._program.connect_after(target_id, first.id)
+                where = f"after {self._block_name(target_id)}"
+            else:
+                self._paste_count += 1
+                offset = 40.0 * self._paste_count
+                first.x = max(0.0, min(CANVAS_WIDTH - BLOCK_WIDTH, first.x + offset))
+                first.y = max(0.0, min(CANVAS_HEIGHT - BLOCK_HEIGHT, first.y + offset))
+                where = "as a free stack - drag it into the program"
+
+            # Select the pasted blocks, so the next Ctrl+V appends after them.
+            self._set_selection({b.id for b in new_blocks if b.type != "end_repeat"})
+            self._set_status(f"Pasted {len(new_blocks)} block(s) {where}")
+            print(f"[Scratch Blocks][copy] pasted {len(new_blocks)} block(s) {where}")
+        except Exception as error:
+            self._set_status(f"Paste failed: {error}")
+            print(f"[Scratch Blocks][copy] paste failed: {error}")
+        self._refresh_canvas()
 
     def _clear(self) -> None:
         if self._runner.is_running:

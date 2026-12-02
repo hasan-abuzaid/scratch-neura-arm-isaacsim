@@ -14,6 +14,13 @@ from .neurapy_backend import NeuraPyBackend
 from . import robot_control as control
 from .robot_control import get_robot_properties
 
+# Real REPEAT from a one-cycle validation (see start(validation=True)):
+# - every REPEAT must end where it starts (sim joint poses within this tolerance),
+#   otherwise later cycles would start from a pose that was never simulated;
+# - before each replayed linear path the real arm must be at that path's start.
+LOOP_CLOSURE_TOLERANCE_DEG = 1.0
+REAL_PATH_START_TOLERANCE_DEG = 1.0
+
 
 class ProgramRunner:
 
@@ -37,6 +44,12 @@ class ProgramRunner:
         self._robot = None
         self._linear_plan = None
         self._profile = None
+        # Joint paths of MOVE LINEAR / MOVE RELATIVE blocks validated in simulation,
+        # by block id: a block inside a REPEAT is validated once and replayed in
+        # every real cycle.
+        self._validated_paths_by_id: dict[str, dict] = {}
+        self._validation_run = False
+        self._loops: list[dict] = []
 
     @property
     def is_running(self) -> bool:
@@ -50,7 +63,11 @@ class ProgramRunner:
         blocks: list[ProgramBlock],
         *,
         offline_joint_target: tuple[NeuraPyBackend, tuple[str, ...]] | None = None,
+        validation: bool = False,
     ) -> bool:
+        """validation=True (simulation run after Sync): every REPEAT runs ONCE.
+        The run records each linear path and checks that every loop ends where
+        it starts, so the real robot can later run all repetitions."""
 
         if self.is_running:
             return False
@@ -70,11 +87,14 @@ class ProgramRunner:
 
         # Expand matched REPEAT / END REPEAT pairs into a sequential snapshot.
         # The robot is initialized only once; ordinary actions are repeated.
+        once = validation and offline_joint_target is None
         try:
-            snapshot = self._expand_repeats(snapshot)
+            snapshot, loops = self._expand(snapshot, once=once)
         except ValueError as error:
             self._on_status(f"Repeat error: {error}")
             return False
+        self._validation_run = once
+        self._loops = loops if once else []
         self._task = asyncio.ensure_future(
             self._run(snapshot, offline_joint_target)
         )
@@ -84,6 +104,15 @@ class ProgramRunner:
     @staticmethod
     def _expand_repeats(blocks: list[ProgramBlock]) -> list[ProgramBlock]:
         """Expand nested, paired loops while preserving block IDs for highlighting."""
+        return ProgramRunner._expand(blocks)[0]
+
+    @staticmethod
+    def _expand(blocks: list[ProgramBlock], once: bool = False):
+        """Expand loops. once=True runs every REPEAT body a single time and also
+        returns the loops as [{"id", "count", "start", "end"}] (indices into the
+        expanded list, end exclusive) for the loop-closure check."""
+        loops: list[dict] = []
+
         def section(start: int, nested: bool = False):
             expanded = []
             i = start
@@ -97,12 +126,19 @@ class ProgramRunner:
                     count = float(current.value)
                     if not math.isfinite(count) or not count.is_integer() or not 1 <= count <= 100:
                         raise ValueError("REPEAT expects an integer from 1 to 100")
+                    first_child = len(loops)
                     inner, i = section(i + 1, nested=True)
                     if not inner:
                         raise ValueError("REPEAT is empty")
                     if len(expanded) + int(count) * len(inner) > 2000:
                         raise ValueError("Too many repeated actions (limit 2000)")
-                    for _ in range(int(count)):
+                    offset = len(expanded)
+                    for loop in loops[first_child:]:      # nested loops: relative -> parent
+                        loop["start"] += offset
+                        loop["end"] += offset
+                    loops.append({"id": current.id, "count": int(count),
+                                  "start": offset, "end": offset + len(inner)})
+                    for _ in range(1 if once else int(count)):
                         expanded.extend(inner)
                     continue
                 if current.type == "initialize_robot" and nested:
@@ -112,7 +148,37 @@ class ProgramRunner:
             if nested:
                 raise ValueError("REPEAT is missing END REPEAT")
             return expanded, i
-        return section(0)[0]
+        return section(0)[0], loops
+
+    def _loop_checkpoint(self, index: int) -> None:
+        """Validation run: remember the simulated arm pose where loops start/end."""
+        if not self._loops or self._robot is None:
+            return
+        try:
+            pose = [float(a) for a in self._robot.get_joint_positions()]
+        except Exception:
+            return
+        for loop in self._loops:
+            if loop["start"] == index:
+                loop["start_pose"] = pose
+            if loop["end"] == index:
+                loop["end_pose"] = pose
+
+    def _check_loop_closure(self) -> None:
+        """Every validated REPEAT must end where it started, so that cycle 2..N
+        start from the same pose as the simulated cycle 1."""
+        for loop in self._loops:
+            if loop["count"] <= 1 or "start_pose" not in loop or "end_pose" not in loop:
+                continue
+            a, b = loop["start_pose"], loop["end_pose"]
+            deviation = max((abs(math.degrees(x - y)) for x, y in zip(a, b)), default=0.0)
+            print(f"[Scratch Blocks][validate] REPEAT {loop['count']}x: end vs start pose "
+                  f"{deviation:.2f} deg (limit {LOOP_CLOSURE_TOLERANCE_DEG:g})")
+            if deviation > LOOP_CLOSURE_TOLERANCE_DEG:
+                raise RuntimeError(
+                    f"REPEAT {loop['count']}x does not end where it starts ({deviation:.1f} deg). "
+                    "The real robot could not repeat the validated cycle: make the last moves "
+                    "of the loop return to the pose at its beginning.")
 
     def stop(self) -> None:
 
@@ -136,11 +202,10 @@ class ProgramRunner:
         self._robot_path = None
         self._linear_plan = None
         self._profile = None
-        if real:
-            # Joint paths validated by the last simulation run, in program order.
-            self._real_linear_queue = list(getattr(self, "_validated_linear_paths", []))
-        else:
-            self._validated_linear_paths = []
+        if not real:
+            self._validated_paths_by_id = {}
+        elif self._validation_run:
+            self._validation_run = False   # never treat a real run as validation
 
         try:
             if offline_joint_target is not None:
@@ -156,8 +221,13 @@ class ProgramRunner:
 
             last_end = None  # [timing] end of the previous real NeuraPy call
 
-            for block in blocks:
+            if self._validation_run and self._loops:
+                self._on_status("Validation run: each REPEAT runs once here, the real robot repeats it")
+            ended_by_stop = False
+            for index, block in enumerate(blocks):
 
+                if self._validation_run:
+                    self._loop_checkpoint(index)
                 self._on_active_block(block.id)
 
                 # STOP PROGRAM: end the block sequence, including enclosing REPEAT loops.
@@ -165,6 +235,7 @@ class ProgramRunner:
                 if block.type == "stop_program":
                     self._on_status("STOP PROGRAM: sequence ended")
                     completed_detail = "STOP PROGRAM"
+                    ended_by_stop = True
                     break
 
                 if offline_joint_target is not None:
@@ -192,9 +263,9 @@ class ProgramRunner:
                     t0 = time.perf_counter()
                     if block.type in ("move_linear", "move_relative"):
                         # Replay the joint path that was validated in simulation.
-                        if not self._real_linear_queue:
-                            raise RuntimeError("No validated MOVE LINEAR path: Run in simulation first.")
-                        path = self._real_linear_queue.pop(0)
+                        path = self._validated_paths_by_id.get(block.id)
+                        if path is None:
+                            raise RuntimeError("No validated MOVE LINEAR path: Sync and Run in simulation first.")
                         completed_detail = await self._in_thread(
                             self._run_real_linear_path, path, *offline_joint_target)
                     else:
@@ -318,10 +389,10 @@ class ProgramRunner:
                     action = control.move_relative if is_relative else control.move_linear
                     result = await action(self._robot, self._profile, parameters, self._on_status)
                     self._linear_plan = result["plan"]
-                    self._validated_linear_paths.append({
+                    self._validated_paths_by_id[block.id] = {
                         "joint_names": list(result["plan"]["joint_names"]),
                         "waypoints": [list(map(float, q)) for q in result["plan"]["waypoints"]],
-                    })
+                    }
                     completed_detail = f"{'RELATIVE' if is_relative else 'LINEAR'} EXECUTED | estimated error {result['estimated_error_mm']:.3f} mm"
                     self._on_status(completed_detail)
 
@@ -331,8 +402,13 @@ class ProgramRunner:
                     action = str(block.value).strip().lower()
                     self._on_status(f"Gripper {action}")
                     result = await control.set_gripper(self._robot, self._profile, action)
-                    completed_detail = f"GRIPPER {action.upper()} | target positions reached"
-                    carb.log_info(f"[Scratch Blocks] {completed_detail}; readback={result['positions']}; max error={result['max_error']:g} {result['unit']}; no grasp detection")
+                    if result.get("grasped"):
+                        completed_detail = "GRIPPER CLOSE | object grasped"
+                    elif action == "close":
+                        completed_detail = "GRIPPER CLOSE | closed, nothing between the fingers"
+                    else:
+                        completed_detail = f"GRIPPER {action.upper()} | target positions reached"
+                    carb.log_info(f"[Scratch Blocks] {completed_detail}; readback={result['positions']}; max error={result['max_error']:g} {result['unit']}")
                     self._on_status(completed_detail)
 
                 elif block.type == "move_all_joints":
@@ -395,6 +471,10 @@ class ProgramRunner:
                         f"Unknown block: {block.type}"
                     )
 
+            if self._validation_run and not ended_by_stop:
+                self._loop_checkpoint(len(blocks))
+                self._check_loop_closure()
+
             self._on_status(
                 f"Completed | {completed_detail}" if completed_detail else "Completed"
             )
@@ -452,6 +532,14 @@ class ProgramRunner:
         if missing:
             raise ValueError(f"Linear path joints not on the controller: {missing}")
         current = backend.read_joint_angles()
+        # The path was validated from its first waypoint: the real arm must be there.
+        start = path["waypoints"][0]
+        deviation = max(abs(math.degrees(current[axis_names.index(n)] - float(v)))
+                        for n, v in zip(names, start))
+        if deviation > REAL_PATH_START_TOLERANCE_DEG:
+            raise RuntimeError(
+                f"Real arm is {deviation:.1f} deg away from the validated start of this "
+                f"MOVE LINEAR (limit {REAL_PATH_START_TOLERANCE_DEG:g} deg) - stopped before moving")
         points = []
         for q in path["waypoints"][1:]:              # [0] is the start pose the arm is at
             full = list(current)

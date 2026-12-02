@@ -1,4 +1,9 @@
-"""Configured multi-joint gripper positioning; no object-grasp detection."""
+"""Configured multi-joint gripper positioning with simple grasp detection.
+
+A close that is stopped by an object (fingers moved, then stalled before the
+closed position) counts as a grasp; the closed target stays commanded so the
+drive keeps squeezing the object.
+"""
 from __future__ import annotations
 import asyncio
 import math
@@ -6,6 +11,14 @@ import time
 import numpy as np
 import omni.timeline
 from isaacsim.core.utils.types import ArticulationAction
+
+# Grasp detection while closing: if the fingers stay within STALL_RANGE for
+# STALL_SECONDS (contact jitter included) after having travelled, an object
+# stopped them. If that never triggers, a close that ends at the timeout with
+# travelled fingers is still treated as a grasp instead of an error.
+STALL_RANGE = 0.0005   # m (or rad): max finger spread inside the window
+STALL_SECONDS = 0.3
+GRIPPER_CODE_VERSION = "grasp-detect-2"
 
 
 def gripper_parameters(robot, profile: dict, action: str):
@@ -51,10 +64,14 @@ def gripper_parameters(robot, profile: dict, action: str):
 
 
 async def set_gripper(robot, profile: dict, action: str) -> dict:
-    """Open/close a configured empty gripper and await all target positions.
+    """Open/close a configured gripper and await the result.
 
-    A blocked gripper times out. Reaching a position does not prove a grasp.
-    Stop cancels new targets and requests a hold at measured finger positions.
+    open:  waits until all fingers reach the open positions; a blocked open times out.
+    close: finishes when the fingers reach the closed positions (grasped=False,
+           nothing between the fingers) or when they moved and then stalled on an
+           object (grasped=True). After a grasp the closed target stays commanded,
+           so the drive keeps squeezing. Fingers that never move still time out.
+    Stop/errors cancel new targets and request a hold at measured finger positions.
     """
     indices, target, tolerance, duration, timeout = gripper_parameters(robot, profile, action)
     timeline = omni.timeline.get_timeline_interface()
@@ -75,14 +92,38 @@ async def set_gripper(robot, profile: dict, action: str) -> dict:
             send(start + (target - start) * step / 40.0)
             await asyncio.sleep(duration / 40.0)
         deadline = time.monotonic() + timeout
+        unit = profile["gripper"]["position_unit"]
+        history = []   # (time, positions) of the last STALL_SECONDS
+        print(f"[Gripper] {action}: start={start.tolist()} target={target.tolist()} ({GRIPPER_CODE_VERSION})")
+
+        def grasp_result(current, error, reason):
+            print(f"[Gripper] close stopped by object ({reason}): positions={current.tolist()} "
+                  f"gap to closed={error:.4f} {unit} -> grasp")
+            # The closed target stays commanded, so the drive keeps squeezing.
+            return {"action": action, "positions": current.tolist(), "max_error": error,
+                    "unit": unit, "grasped": True}
+
         while True:
             if not timeline.is_playing():
                 raise RuntimeError("Simulation stopped during gripper movement")
+            now = time.monotonic()
             current = measured()
             error = float(np.max(np.abs(current - target)))
             if error <= tolerance:
-                return {"action": action, "positions": current.tolist(), "max_error": error, "unit": profile["gripper"]["position_unit"]}
-            if time.monotonic() >= deadline:
+                print(f"[Gripper] {action}: target reached, positions={current.tolist()}")
+                return {"action": action, "positions": current.tolist(), "max_error": error,
+                        "unit": unit, "grasped": False}
+            travelled = float(np.max(np.abs(current - start)))
+            if action == "close":
+                history.append((now, current.copy()))
+                history = [(t, v) for t, v in history if now - t <= STALL_SECONDS]
+                window_full = now - history[0][0] >= STALL_SECONDS * 0.9
+                spread = float(np.max(np.ptp(np.stack([v for _, v in history]), axis=0)))
+                if window_full and spread < STALL_RANGE and travelled > tolerance:
+                    return grasp_result(current, error, f"stalled, spread {spread * 1000:.3f} mm")
+            if now >= deadline:
+                if action == "close" and travelled > tolerance:
+                    return grasp_result(current, error, "timeout after travel")
                 raise TimeoutError(f"Gripper {action} target not reached; error={error:g}; check obstruction/configuration")
             await asyncio.sleep(0.05)
     except (asyncio.CancelledError, Exception):

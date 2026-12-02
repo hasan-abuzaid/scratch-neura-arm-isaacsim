@@ -250,8 +250,13 @@ def mounted_grippers(stage, arm_path: str | None = None) -> list[str]:
             if is_mounted(p) and (arm_path is None or mounted_on(p) == arm_path)]
 
 
-def mount(stage, arm_path: str, gripper_path: str, arm_profile: dict | None = None) -> dict:
-    """Attach gripper_path to the tool flange of arm_path. Returns a summary."""
+def mount(stage, arm_path: str, gripper_path: str, arm_profile: dict | None = None,
+          yaw_degrees: float = 0.0) -> dict:
+    """Attach gripper_path to the tool flange of arm_path. Returns a summary.
+
+    yaw_degrees turns the gripper about the flange's tool axis (local Z), so the
+    simulated gripper can be bolted on like the real one (e.g. 90 = fingers
+    rotated a quarter turn)."""
     gripper = stage.GetPrimAtPath(gripper_path)
     if not gripper.IsValid():
         raise ValueError(f"Gripper {gripper_path} not found")
@@ -268,6 +273,10 @@ def mount(stage, arm_path: str, gripper_path: str, arm_profile: dict | None = No
     cache = UsdGeom.XformCache()
     t_link = _world(cache, stage.GetPrimAtPath(link_path))
     t_flange = _world(cache, stage.GetPrimAtPath(frame_path))
+    if yaw_degrees:
+        # Turn the mounting frame about the flange's own Z axis (tool axis).
+        turn = Gf.Matrix4d(1.0).SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, 1), float(yaw_degrees)))
+        t_flange = turn * t_flange
     t_body = _world(cache, body)
     t_gripper = _world(cache, gripper)
     t_parent = _world(cache, gripper.GetParent())
@@ -319,7 +328,7 @@ def mount(stage, arm_path: str, gripper_path: str, arm_profile: dict | None = No
     gripper.CreateAttribute(A_CREATED_JOINT, Sdf.ValueTypeNames.Bool, custom=True).Set(created)
     gripper.CreateAttribute(A_REMOVED, Sdf.ValueTypeNames.StringArray, custom=True).Set(removed)
     return {"arm": arm_path, "gripper": gripper_path, "link": link_path,
-            "flange": frame_path, "joint": str(joint.GetPath())}
+            "flange": frame_path, "joint": str(joint.GetPath()), "yaw_degrees": float(yaw_degrees)}
 
 
 def check_mounted(stage, arm_path: str, gripper_path: str) -> None:

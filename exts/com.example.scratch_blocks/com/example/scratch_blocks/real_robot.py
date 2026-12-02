@@ -42,11 +42,20 @@ def max_joint_speed_deg_s(joint_name: str, default: float = 180.0) -> float:
 
 
 def prepare_neurapy_import() -> None:
-    """Make pywin32's DLLs loadable inside Isaac Sim (same fix as done by hand).
+    """Prepare NeuraPy imports on Linux and Windows."""
 
-    Isaac Sim ships pywin32 in exts/omni.pip.cloud/pip_prebundle, but the
-    running app never registers its DLL folder, so `import win32api` fails.
-    """
+    if sys.platform == "linux":
+        # NeuraPy installed in a separate venv: set NEURAPY_SITE_PACKAGES to its
+        # site-packages folder (several folders: separate with ':') before starting
+        # Isaac Sim, e.g. export NEURAPY_SITE_PACKAGES=$HOME/neurapy-env/lib/python3.12/site-packages
+        for path in os.environ.get("NEURAPY_SITE_PACKAGES", "").split(os.pathsep):
+            if path and os.path.isdir(path) and path not in sys.path:
+                sys.path.append(path)
+        return
+
+    if sys.platform != "win32":
+        return
+
     try:
         import win32api  # noqa: F401  (already works: nothing to do)
         return

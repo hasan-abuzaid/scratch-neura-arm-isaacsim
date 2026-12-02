@@ -185,6 +185,8 @@ class ProgramBlock:
                 raise ValueError("MOVE ALL requires targets")
             value = {"targets": str(raw_value.get("targets", ""))}
             parse_joint_targets(value["targets"])
+            if str(raw_value.get("position", "")).strip():
+                value["position"] = str(raw_value["position"]).strip()   # saved position name
         elif block_type == "move_joint":
             if not isinstance(raw_value, dict):
                 raise ValueError("MOVE JOINT requires a parameter dictionary")
@@ -544,7 +546,10 @@ def retarget_joint_names(program: "BlockProgram", new_names: list[str]) -> tuple
                 block_changed |= new != old
                 new_targets[new] = degrees
             if block_changed:
+                position = block.value.get("position")
                 block.value = {"targets": ", ".join(f"{n}={d:g}" for n, d in new_targets.items())}
+                if position:
+                    block.value["position"] = position
                 changed += 1
     return changed, sorted(missing)
 
