@@ -122,6 +122,7 @@ def validate_pick_place_parameters(raw_value: Any) -> dict[str, Any]:
         date from the saved positions by the editor.
     count: cubes to move. Cube i (0-based) is grasped lift + i*cube below Pick (the
         pick tower shrinks) and released lift - i*cube below Place (the tower grows).
+    The block first moves straight up by lift from wherever the arm is, then travels.
     """
     if not isinstance(raw_value, dict):
         raise ValueError("PICK & PLACE requires a parameter dictionary")
@@ -167,6 +168,10 @@ def expand_pick_place(block: "ProgramBlock") -> list["ProgramBlock"]:
                                            "coordinate_mode": "relative"})
 
     cube, lift = value["cube_cm"] / 100.0, value["lift_cm"] / 100.0
+    # Start: leave the current spot straight UP first. MOVE ALL is a joint move (curved
+    # path), so travelling from a low pose (e.g. still at the table after a stopped run)
+    # would sweep across the table. Lifted first, the travel to Pick happens up high.
+    steps.append(("move_relative", vertical(lift)))
     for i in range(value["count"]):
         pick_depth = lift + i * cube
         place_depth = lift - i * cube
