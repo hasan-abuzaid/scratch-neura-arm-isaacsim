@@ -95,6 +95,7 @@ ROS 2:    blocks UI → runner.py → RosBackend     → ROS 2 → neura_driver 
 - **Match joints by name.** `/joint_states` order is `joint1, joint3, joint4, joint5, joint2, joint6`.
 - The trajectory controller **holds its last target**: before re-enabling motion,
   send a goal to the current pose so it doesn't jump to an old target.
+- After a night the C++ interface was off again and "Act on real" reported "did not move at all" (3 Dec) — activate it at the start of every session.
 - `/set_robot_power_state` returned `False` every time, also when motion worked
   (robot powered from the GUI). Don't treat it as an error.
 - The driver has **no simulation/mock mode** — launching it always connects to the real arm.
@@ -135,9 +136,9 @@ background with `stop_program()`. It is the reference for `ros_backend.py`.
 | 0 | Driver connects, `/joint_states`, RViz, Isaac twin via Action Graph | ✅ 2 Dec |
 | 0 | Real arm moves from ROS (CLI, Script Editor, async runner with stop) | ✅ 2 Dec |
 | 1 | Extension loads in Isaac Sim 5.1 on Ubuntu (simulation only) | ✅ 2 Dec (loads, runs blocks in sim) |
-| 2 | `ros_backend.py`: `RosReader` + `RosBackend` (joint moves, paths, wave, verify) | written + offline test (`tests/test_ros_backend.py`), not lab-tested |
-| 3 | `REAL_BACKEND` switch in `real_robot.py`; `extension.py` builds the backend from it | done (default `"ros"`), not lab-tested |
-| 4 | Lab test: Sync → SINGLE JOINT → MOVE ALL → REPEAT → MOVE LINEAR on the real arm | ☐ |
+| 2 | `ros_backend.py`: `RosReader` + `RosBackend` (joint moves, paths, wave, verify) | ✅ reader + single joint lab-tested 3 Dec; paths/wave not yet |
+| 3 | `REAL_BACKEND` switch in `real_robot.py`; `extension.py` builds the backend from it | ✅ 3 Dec |
+| 4 | Lab test: Sync → SINGLE JOINT → MOVE ALL → REPEAT → MOVE LINEAR on the real arm | Sync ✅, SINGLE JOINT ✅ 3 Dec (Sync → Run → Act on real through ROS); rest ☐ |
 | 5 | Gripper via OnRobot ROS driver | ☐ |
 | 6 | MoveIt (`neura_moveit`): collision objects (table), planned moves | ☐ |
 | 7 | Decide: Isaac Sim 6.2 on Ubuntu (driver update) vs. stay on 5.1 | ☐ |
