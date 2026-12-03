@@ -61,7 +61,7 @@ BTN_RUN = 0xFF43A02E         # green
 BTN_STOP = 0xFF3336DA        # red
 BTN_REAL = 0xFF227EE6        # orange: anything that touches the real robot
 CATEGORY_COLORS = {"ROBOT": 0xFF2F7CE8, "MOTION": 0xFFF35A96, "GRIPPER": 0xFFC255C0,
-                   "CONTROL": 0xFF2E9AD9}
+                   "TASKS": 0xFF4CC24C, "CONTROL": 0xFF2E9AD9}
 ZOOM_MIN = 0.50
 ZOOM_MAX = 2.00
 ZOOM_STEP = 0.25
