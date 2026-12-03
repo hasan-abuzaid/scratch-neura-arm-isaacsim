@@ -103,7 +103,7 @@ PICK_PLACE_WIDTH = 760.0
 # PICK & PLACE number fields: (value key, caption, tooltip)
 PICK_PLACE_FIELDS = (("count", "cubes", "How many cubes to move (the tower at Pick, top cube first)"),
                      ("cube_cm", "cube cm", "Cube edge length in cm: each next cube is grasped this much lower and placed this much higher"),
-                     ("lift_cm", "lift cm", "How far the gripper goes down from the Pick/Place pose to the first cube (cm)"))
+                     ("lift_cm", "lift cm", "Approach height: the gripper comes down from this many cm straight above Pick/Place (cm)"))
 WAVE_FIELDS = (("low", "low", "Lower end of the swing (degrees)"),
                ("high", "high", "Upper end of the swing (degrees); the wave starts here"),
                ("frequency", "Hz", "Full swings per second (simulation; the real arm uses its fixed speed)"),
@@ -3169,6 +3169,7 @@ class ScratchBlocksWindow(ui.Window):
                     if not profile.get("gripper"):
                         raise ValueError("PICK & PLACE: add INIT GRIPPER before it")
                     self._refresh_pick_place_targets(block)
+                    self._compute_pick_place_approach(block, profile)
                     value = validate_pick_place_parameters(block.value)
                     for key, label in (("pick_targets", "Pick"), ("place_targets", "Place")):
                         if not value[key]:
@@ -3550,6 +3551,36 @@ class ScratchBlocksWindow(ui.Window):
         block.value = validate_pick_place_parameters(value)
         return (block.value["pick_targets"], block.value["place_targets"]) != before
 
+    def _compute_pick_place_approach(self, block: ProgramBlock, profile: dict) -> None:
+        """Poses lift cm straight above Pick and Place (IK in the simulation). Cached in
+        the block until a position or the lift changes."""
+        from .model import pick_place_above_key
+        value = validate_pick_place_parameters(block.value)
+        if not value["pick_targets"] or not value["place_targets"]:
+            return                               # reported by the compile check
+        key = pick_place_above_key(value)
+        if value["above_for"] == key and value["pick_above_targets"] and value["place_above_targets"]:
+            return
+        import omni.timeline
+        if not omni.timeline.get_timeline_interface().is_playing():
+            raise ValueError("PICK & PLACE: press Play first - the approach poses above Pick "
+                             "and Place are computed in the simulation")
+        from .pick_place_kinematics import above_pose_targets
+        from .robot_init import initialize_robot
+        init = next(b for b in self._program.execution_blocks() if b.type == "initialize_robot")
+        robot = initialize_robot(validate_initialize_parameters(init.value)["robot_path"])
+        lift = value["lift_cm"] / 100.0
+        try:
+            value["pick_above_targets"] = above_pose_targets(robot, profile, value["pick_targets"], lift)
+            value["place_above_targets"] = above_pose_targets(robot, profile, value["place_targets"], lift)
+        except Exception as error:
+            raise ValueError(f"PICK & PLACE: cannot go {value['lift_cm']:g} cm straight up from "
+                             f"Pick/Place: {error}") from error
+        value["above_for"] = key
+        block.value = validate_pick_place_parameters(value)
+        print(f"[Scratch Blocks][pick&place] above Pick:  {value['pick_above_targets']}")
+        print(f"[Scratch Blocks][pick&place] above Place: {value['place_above_targets']}")
+
     def _build_pick_place_fields(self, block: ProgramBlock) -> None:
         scale = self._zoom
         try:
@@ -3570,7 +3601,9 @@ class ScratchBlocksWindow(ui.Window):
             missing = bool(name) and name not in self._positions
             text = (f"{name} (deleted)" if missing else name) if name else "position"
             tip = (f"{which.capitalize()} position: {name}" if name else
-                   f"Choose the saved {which} position (the pose 'lift cm' above the cube)")
+                   ("Choose the saved Pick position: gripper AT the top cube, where it closes"
+                    if which == "pick" else
+                    "Choose the saved Place position: gripper where it opens the first cube"))
             on_press = lambda px, py, button, m, b_id=block.id, w=which: \
                 self._pick_place_menu_pressed(b_id, w, button)
             self._build_menu_field((x + 40) * scale, top, ui.Pixel(96 * scale), height,

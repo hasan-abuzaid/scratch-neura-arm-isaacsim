@@ -116,13 +116,17 @@ def validate_wave_parameters(raw_value: Any) -> dict[str, str | float]:
 def validate_pick_place_parameters(raw_value: Any) -> dict[str, Any]:
     """PICK & PLACE: move a tower of cubes from the Pick position to the Place position.
 
-    pick / place: names of saved positions - the gripper pose `lift_cm` ABOVE the
-        grasp of the top cube (pick) / of the first cube on the table (place).
+    pick / place: names of saved positions - the FINAL poses: Pick = gripper at the top
+        cube, where it closes; Place = gripper where it opens the first cube (on the table).
     pick_targets / place_targets: their joint angles ("name=deg, ..."), kept up to
         date from the saved positions by the editor.
-    count: cubes to move. Cube i (0-based) is grasped lift + i*cube below Pick (the
-        pick tower shrinks) and released lift - i*cube below Place (the tower grows).
-    Starts by going straight up by lift, then to Pick; ends standing at the Place pose.
+    pick_above_targets / place_above_targets: the same gripper pose lift_cm straight
+        ABOVE them, computed with IK in the simulation (pick_place_kinematics.py);
+        above_for records which poses + lift they were computed for.
+    count: cubes to move. Cube i (0-based) is grasped i*cube below Pick (the pick tower
+        shrinks) and released i*cube above Place (the tower grows).
+    Sequence: up by lift -> above Pick -> down -> CLOSE -> up -> above Place -> down ->
+        OPEN -> up -> (next cube). Ends standing above Place.
     """
     if not isinstance(raw_value, dict):
         raise ValueError("PICK & PLACE requires a parameter dictionary")
@@ -134,6 +138,9 @@ def validate_pick_place_parameters(raw_value: Any) -> dict[str, Any]:
         "count": float(raw_value.get("count", 1)),
         "cube_cm": float(raw_value.get("cube_cm", 4.0)),
         "lift_cm": float(raw_value.get("lift_cm", 8.0)),
+        "pick_above_targets": str(raw_value.get("pick_above_targets", "")).strip(),
+        "place_above_targets": str(raw_value.get("place_above_targets", "")).strip(),
+        "above_for": str(raw_value.get("above_for", "")),
     }
     count, cube, lift = value["count"], value["cube_cm"], value["lift_cm"]
     if not all(math.isfinite(v) for v in (count, cube, lift)):
@@ -147,11 +154,16 @@ def validate_pick_place_parameters(raw_value: Any) -> dict[str, Any]:
     if lift - (count - 1) * cube < 1.0:
         raise ValueError(f"PICK & PLACE: lift {lift:g} cm is too small for a tower of {count:g} "
                          f"cubes of {cube:g} cm - use at least {(count - 1) * cube + 1:g} cm")
-    for key in ("pick_targets", "place_targets"):
+    for key in ("pick_targets", "place_targets", "pick_above_targets", "place_above_targets"):
         if value[key]:
             parse_joint_targets(value[key])
     value["count"] = int(count)
     return value
+
+
+def pick_place_above_key(value: dict) -> str:
+    """What the approach poses depend on: both saved poses and the lift."""
+    return f"{value.get('pick_targets', '')}|{value.get('place_targets', '')}|{float(value.get('lift_cm', 0)):g}"
 
 
 def expand_pick_place(block: "ProgramBlock") -> list["ProgramBlock"]:
@@ -161,6 +173,10 @@ def expand_pick_place(block: "ProgramBlock") -> list["ProgramBlock"]:
     for key, label in (("pick_targets", "Pick"), ("place_targets", "Place")):
         if not value[key]:
             raise ValueError(f"PICK & PLACE: choose the {label} position")
+    if (not value["pick_above_targets"] or not value["place_above_targets"]
+            or value["above_for"] != pick_place_above_key(value)):
+        raise ValueError("PICK & PLACE: approach poses not computed yet - press Play, then Run "
+                         "(they are computed in the simulation)")
     steps: list[tuple[str, Any]] = []
 
     def vertical(dz_m: float) -> dict:
@@ -172,14 +188,14 @@ def expand_pick_place(block: "ProgramBlock") -> list["ProgramBlock"]:
     # (a joint move with a curved path) never sweeps low across the table.
     steps.append(("move_relative", vertical(lift)))
     for i in range(value["count"]):
-        pick_depth = lift + i * cube
-        place_depth = lift - i * cube
+        pick_depth = lift + i * cube      # Pick is the top cube; each next one is lower
+        place_depth = lift - i * cube     # Place is the first cube; each next one is higher
         steps += [
-            ("move_all_joints", {"targets": value["pick_targets"]}),
+            ("move_all_joints", {"targets": value["pick_above_targets"]}),
             ("move_relative", vertical(-pick_depth)),
             ("gripper", "close"),
             ("move_relative", vertical(pick_depth)),
-            ("move_all_joints", {"targets": value["place_targets"]}),
+            ("move_all_joints", {"targets": value["place_above_targets"]}),
             ("move_relative", vertical(-place_depth)),
             ("gripper", "open"),
             ("move_relative", vertical(place_depth)),
