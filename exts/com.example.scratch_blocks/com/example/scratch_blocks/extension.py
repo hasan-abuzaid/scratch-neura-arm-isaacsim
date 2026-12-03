@@ -191,6 +191,7 @@ class ScratchBlocksWindow(ui.Window):
         self._project_name_model = ui.SimpleStringModel("my_program")
         self._projects_dir = self._load_projects_dir()
         self._positions = self._load_positions()
+        self._pose_history = self._load_pose_history()
         self._folder_window = None
         # Dropdown labels on blocks, updated in place instead of rebuilding.
         self._joint_labels: dict[str, Any] = {}
@@ -231,8 +232,11 @@ class ScratchBlocksWindow(ui.Window):
         self._mouse_scale: tuple[float, float] | None = None
         # Copy / paste: copied blocks as plain data (independent of later edits).
         self._clipboard: list[dict[str, Any]] = []
-        # Saved robot positions (name -> joint angles in degrees), shared by all programs.
-        self._positions: dict[str, dict] = {}
+        # Saved robot positions (name -> joint angles in degrees, shared by all programs)
+        # and the pose history (Sync / run-end poses, newest first) are LOADED above.
+        # Don't reset them here: that emptied the list on every start, and the next
+        # save then overwrote positions.json without the older positions.
+        self._history_menu = None
         self._positions_frame = None
         self._position_name_model = ui.SimpleStringModel("")
         self._position_menu = None
@@ -2895,6 +2899,7 @@ class ScratchBlocksWindow(ui.Window):
                                  f"{len(self._sim_arm.dof_names)}: wrong robot model in the scene?")
             self._apply_sim_pose(angles)
             self._sync_pose = angles
+            self._record_pose("Sync (real arm)", list(self._sim_arm.dof_names), angles)
             self._invalidate()
             degrees = [round(math.degrees(a), 1) for a in angles]
             gripper = self._sync_sim_gripper()
@@ -3017,6 +3022,7 @@ class ScratchBlocksWindow(ui.Window):
         if real:
             asyncio.ensure_future(self._end_real_run(succeeded))
             return
+        self._record_current_sim_pose("end of simulation run" + ("" if succeeded else " (stopped)"))
         if succeeded and self._pending_validation is not None:
             self._validation = self._pending_validation
             self._set_status("VALIDATED in simulation (every REPEAT checked once) - "
@@ -3094,6 +3100,7 @@ class ScratchBlocksWindow(ui.Window):
 
     async def _end_real_run(self, succeeded: bool) -> None:
         await asyncio.sleep(1.0)  # let the mirror show the final pose
+        self._record_current_sim_pose("end of REAL run" + ("" if succeeded else " (stopped)"))
         if self._mirror is not None:
             self._mirror.stop()
             self._mirror = None
@@ -3290,6 +3297,10 @@ class ScratchBlocksWindow(ui.Window):
                               "Simulation playing; after Sync this is the REAL robot's pose.\n"
                               "Saving an existing name updates every block that uses it.",
                       style=self._button_style(BTN_REAL))
+        ui.Button("From history ...", height=24, clicked_fn=self._show_history_menu,
+                  tooltip="Save a pose the arm had earlier: at a Sync or at the end of a run\n"
+                          "(kept between sessions). Uses the name typed above, or P1, P2 ...",
+                  style=self._button_style(BTN_REAL))
         self._positions_frame = ui.Frame(height=0)
         self._positions_frame.set_build_fn(self._build_position_templates)
         ui.Spacer(height=4)
@@ -3391,9 +3402,14 @@ class ScratchBlocksWindow(ui.Window):
         except Exception as error:
             self._set_status(f"Save pose failed: {error}")
             return
+        self._store_position(name, {joint: round(math.degrees(angle), 2)
+                                    for joint, angle in zip(names, angles)})
+
+    def _store_position(self, name: str, joints_deg: dict[str, float]) -> None:
+        """Save joint angles (degrees) under a name; blocks using that name follow."""
         existed = name in self._positions
         self._positions[name] = {
-            "joints": {joint: round(math.degrees(angle), 2) for joint, angle in zip(names, angles)},
+            "joints": dict(joints_deg),
             "robot": next((validate_initialize_parameters(b.value)["robot_path"]
                            for b in self._program.execution_blocks() if b.type == "initialize_robot"), ""),
             "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -3423,6 +3439,82 @@ class ScratchBlocksWindow(ui.Window):
         if self._positions_frame is not None:
             self._positions_frame.rebuild()
         self._refresh_canvas()
+
+    # ---- pose history: poses from earlier Syncs and runs -------------------------
+    HISTORY_LIMIT = 30
+
+    def _pose_history_path(self) -> str:
+        return os.path.join(self._projects_dir, "pose_history.json")
+
+    def _load_pose_history(self) -> list[dict]:
+        try:
+            with open(self._pose_history_path(), "r", encoding="utf-8") as stream:
+                data = json.load(stream)
+            entries = data.get("history", []) if isinstance(data, dict) else []
+            return [e for e in entries if isinstance(e, dict) and isinstance(e.get("joints"), dict)
+                    ][: self.HISTORY_LIMIT]
+        except FileNotFoundError:
+            return []
+        except Exception as error:
+            print(f"[Scratch Blocks][history] could not read {self._pose_history_path()}: {error}")
+            return []
+
+    def _record_pose(self, source: str, names: list[str], angles_rad: list[float]) -> None:
+        """Remember a pose (newest first). Never raises: history is a convenience."""
+        try:
+            if len(names) != len(angles_rad) or not all(math.isfinite(float(a)) for a in angles_rad):
+                return
+            joints = {n: round(math.degrees(float(a)), 2) for n, a in zip(names, angles_rad)}
+            if self._pose_history and self._pose_history[0]["joints"] == joints:
+                return                                  # same pose as the last entry
+            self._pose_history.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                          "source": source, "joints": joints})
+            del self._pose_history[self.HISTORY_LIMIT:]
+            os.makedirs(self._projects_dir, exist_ok=True)
+            path = self._pose_history_path()
+            with open(path + ".tmp", "w", encoding="utf-8") as stream:
+                json.dump({"version": 1, "history": self._pose_history}, stream, indent=2)
+            os.replace(path + ".tmp", path)
+        except Exception as error:
+            print(f"[Scratch Blocks][history] not recorded: {error}")
+
+    def _record_current_sim_pose(self, source: str) -> None:
+        try:
+            arm = self._sim_arm if self._sim_arm is not None else self._find_sim_arm()
+            self._record_pose(source, list(arm.dof_names),
+                              [float(a) for a in arm.get_joint_positions()])
+        except Exception as error:
+            print(f"[Scratch Blocks][history] no pose at '{source}': {error}")
+
+    def _show_history_menu(self) -> None:
+        if self._runner.is_running:
+            self._set_status("History: wait until the current run has finished")
+            return
+        self._history_menu = ui.Menu("Pose history")
+        with self._history_menu:
+            if not self._pose_history:
+                ui.MenuItem("No poses yet: they are recorded at every Sync and run end",
+                            enabled=False)
+            for index, entry in enumerate(self._pose_history):
+                degrees = ", ".join(f"{float(v):.1f}" for v in entry["joints"].values())
+                when = str(entry.get("time", ""))[5:16]      # MM-DD HH:MM
+                ui.MenuItem(f"{when}  {entry.get('source', '')}:  [{degrees}]",
+                            triggered_fn=lambda i=index: self._save_position_from_history(i))
+        self._history_menu.show()
+
+    def _save_position_from_history(self, index: int) -> None:
+        if self._runner.is_running or not 0 <= index < len(self._pose_history):
+            return
+        entry = self._pose_history[index]
+        name = self._clean_position_name(self._position_name_model.get_value_as_string())
+        if not name:
+            number = 1
+            while f"P{number}" in self._positions:
+                number += 1
+            name = f"P{number}"
+        self._store_position(name, entry["joints"])
+        self._set_status(f"Position '{name}' saved from history ({entry.get('time', '')}, "
+                         f"{entry.get('source', '')})")
 
     def _delete_position(self, name: str) -> None:
         if name not in self._positions:
