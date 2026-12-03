@@ -143,6 +143,11 @@ class ProgramRunner:
                     continue
                 if current.type == "initialize_robot" and nested:
                     raise ValueError("INIT ROBOT must be outside REPEAT")
+                if current.type == "pick_place":          # a preset: run as its primitive blocks
+                    from .model import expand_pick_place
+                    expanded.extend(expand_pick_place(current))
+                    i += 1
+                    continue
                 expanded.append(current)
                 i += 1
             if nested:
@@ -228,7 +233,7 @@ class ProgramRunner:
 
                 if self._validation_run:
                     self._loop_checkpoint(index)
-                self._on_active_block(block.id)
+                self._on_active_block(block.id.split("#", 1)[0])   # PICK & PLACE steps light up their block
 
                 # STOP PROGRAM: end the block sequence, including enclosing REPEAT loops.
                 # This is a program-flow stop, not an emergency or drive-level stop.

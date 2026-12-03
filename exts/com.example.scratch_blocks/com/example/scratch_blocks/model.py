@@ -6,7 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 
-SUPPORTED_BLOCKS = {"set_speed", "print", "wait", "initialize_robot", "initialize_gripper", "robot_properties", "move_joint", "move_all_joints", "move_linear", "move_relative", "gripper", "repeat", "end_repeat", "stop_program", "wave"}
+SUPPORTED_BLOCKS = {"set_speed", "print", "wait", "initialize_robot", "initialize_gripper", "robot_properties", "move_joint", "move_all_joints", "move_linear", "move_relative", "gripper", "repeat", "end_repeat", "stop_program", "wave", "pick_place"}
 BLOCK_WIDTH = 360
 BLOCK_HEIGHT = 52
 # Isaac Sim DPI-scales the SVG widget while ui.Placer uses canvas offsets.
@@ -113,6 +113,77 @@ def validate_wave_parameters(raw_value: Any) -> dict[str, str | float]:
             "frequency": frequency, "cycles": cycles}
 
 
+def validate_pick_place_parameters(raw_value: Any) -> dict[str, Any]:
+    """PICK & PLACE: move a tower of cubes from the Pick position to the Place position.
+
+    pick / place: names of saved positions - the gripper pose `lift_cm` ABOVE the
+        grasp of the top cube (pick) / of the first cube on the table (place).
+    pick_targets / place_targets: their joint angles ("name=deg, ..."), kept up to
+        date from the saved positions by the editor.
+    count: cubes to move. Cube i (0-based) is grasped lift + i*cube below Pick (the
+        pick tower shrinks) and released lift - i*cube below Place (the tower grows).
+    """
+    if not isinstance(raw_value, dict):
+        raise ValueError("PICK & PLACE requires a parameter dictionary")
+    value = {
+        "pick": str(raw_value.get("pick", "")).strip(),
+        "place": str(raw_value.get("place", "")).strip(),
+        "pick_targets": str(raw_value.get("pick_targets", "")).strip(),
+        "place_targets": str(raw_value.get("place_targets", "")).strip(),
+        "count": float(raw_value.get("count", 1)),
+        "cube_cm": float(raw_value.get("cube_cm", 4.0)),
+        "lift_cm": float(raw_value.get("lift_cm", 8.0)),
+    }
+    count, cube, lift = value["count"], value["cube_cm"], value["lift_cm"]
+    if not all(math.isfinite(v) for v in (count, cube, lift)):
+        raise ValueError("PICK & PLACE values must be finite")
+    if not count.is_integer() or not 1 <= count <= 20:
+        raise ValueError("PICK & PLACE: cubes must be a whole number from 1 to 20")
+    if not 0.5 <= cube <= 20:
+        raise ValueError("PICK & PLACE: cube size must be 0.5 to 20 cm")
+    if not 1 <= lift <= 40:
+        raise ValueError("PICK & PLACE: lift must be 1 to 40 cm")
+    if lift - (count - 1) * cube < 1.0:
+        raise ValueError(f"PICK & PLACE: lift {lift:g} cm is too small for a tower of {count:g} "
+                         f"cubes of {cube:g} cm - use at least {(count - 1) * cube + 1:g} cm")
+    for key in ("pick_targets", "place_targets"):
+        if value[key]:
+            parse_joint_targets(value[key])
+    value["count"] = int(count)
+    return value
+
+
+def expand_pick_place(block: "ProgramBlock") -> list["ProgramBlock"]:
+    """The block as the primitive blocks it stands for (MOVE ALL / MOVE RELATIVE /
+    GRIPPER). IDs are '<block id>#<step>': unique per step, stable between runs."""
+    value = validate_pick_place_parameters(block.value)
+    for key, label in (("pick_targets", "Pick"), ("place_targets", "Place")):
+        if not value[key]:
+            raise ValueError(f"PICK & PLACE: choose the {label} position")
+    steps: list[tuple[str, Any]] = []
+
+    def vertical(dz_m: float) -> dict:
+        return validate_linear_parameters({"x": 0.0, "y": 0.0, "z": round(dz_m, 6),
+                                           "coordinate_mode": "relative"})
+
+    cube, lift = value["cube_cm"] / 100.0, value["lift_cm"] / 100.0
+    for i in range(value["count"]):
+        pick_depth = lift + i * cube
+        place_depth = lift - i * cube
+        steps += [
+            ("move_all_joints", {"targets": value["pick_targets"]}),
+            ("move_relative", vertical(-pick_depth)),
+            ("gripper", "close"),
+            ("move_relative", vertical(pick_depth)),
+            ("move_all_joints", {"targets": value["place_targets"]}),
+            ("move_relative", vertical(-place_depth)),
+            ("gripper", "open"),
+            ("move_relative", vertical(place_depth)),
+        ]
+    return [ProgramBlock(f"{block.id}#{n}", kind, step_value, block.x, block.y)
+            for n, (kind, step_value) in enumerate(steps)]
+
+
 @dataclass
 class ProgramBlock:
     id: str
@@ -152,6 +223,8 @@ class ProgramBlock:
             value = {"targets": ""}
         elif block_type == "wave":
             value = validate_wave_parameters({"joint_name": "Select joint"})
+        elif block_type == "pick_place":
+            value = validate_pick_place_parameters({})
         elif block_type == "move_joint":
             # Gelenkname bleibt roboterspezifisch und später editierbar.
             value = {"joint_name": "Select joint", "target_degrees": 15.0}
@@ -202,6 +275,8 @@ class ProgramBlock:
             }
         elif block_type == "wave":
             value = validate_wave_parameters(raw_value)
+        elif block_type == "pick_place":
+            value = validate_pick_place_parameters(raw_value)
         elif block_type == "set_speed":
             value = validate_speed(raw_value)
         elif block_type == "wait":

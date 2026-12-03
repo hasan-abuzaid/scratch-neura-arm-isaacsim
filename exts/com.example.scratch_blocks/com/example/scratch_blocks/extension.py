@@ -30,6 +30,7 @@ from .model import (
     validate_linear_parameters,
     validate_initialize_parameters,
     validate_wave_parameters,
+    validate_pick_place_parameters,
 )
 from .runner import ProgramRunner
 
@@ -98,6 +99,11 @@ REPEAT_COLOR = 0xFF328BC5
 END_ARM_WIDTH = 200.0
 # WAVE block: joint menu + four number fields need a wider block than BLOCK_WIDTH.
 WAVE_WIDTH = 520.0
+PICK_PLACE_WIDTH = 760.0
+# PICK & PLACE number fields: (value key, caption, tooltip)
+PICK_PLACE_FIELDS = (("count", "cubes", "How many cubes to move (the tower at Pick, top cube first)"),
+                     ("cube_cm", "cube cm", "Cube edge length in cm: each next cube is grasped this much lower and placed this much higher"),
+                     ("lift_cm", "lift cm", "How far the gripper goes down from the Pick/Place pose to the first cube (cm)"))
 WAVE_FIELDS = (("low", "low", "Lower end of the swing (degrees)"),
                ("high", "high", "Upper end of the swing (degrees); the wave starts here"),
                ("frequency", "Hz", "Full swings per second (simulation; the real arm uses its fixed speed)"),
@@ -371,6 +377,7 @@ class ScratchBlocksWindow(ui.Window):
                     ("set_speed", "Set Joint Speed (deg/s)", "move_joint_block.svg"))),
         ("GRIPPER", (("initialize_gripper", "Initialize Gripper", "initialize_robot_block.svg"),
                      ("gripper", "Gripper open / close", "gripper_block.svg"))),
+        ("TASKS", (("pick_place", "Pick & Place (cubes)", "gripper_block.svg"),)),
         ("CONTROL", (("wait", "Wait seconds", "wait_block.svg"),
                      ("repeat", "Repeat (box)", "repeat_block.svg"),
                      ("stop_program", "Stop Program", "stop_program_block.svg"))),
@@ -512,6 +519,8 @@ class ScratchBlocksWindow(ui.Window):
                     self._build_repeat_field(local)
                 elif block.type == "wave":
                     self._build_wave_fields(local)
+                elif block.type == "pick_place":
+                    self._build_pick_place_fields(local)
 
     # ------------------------------------------------------------------
     # Step 2: live dragging. The handle Placer follows the mouse by itself
@@ -555,6 +564,8 @@ class ScratchBlocksWindow(ui.Window):
             return 100.0
         if block.type == "wave":
             return 50.0
+        if block.type == "pick_place":
+            return 104.0
         if block.type in ("initialize_robot", "set_speed", "move_joint", "move_linear",
                           "move_relative", "gripper", "repeat", "end_repeat"):
             return 90.0
@@ -1126,6 +1137,8 @@ class ScratchBlocksWindow(ui.Window):
             return END_ARM_WIDTH
         if block.type == "wave":
             return WAVE_WIDTH
+        if block.type == "pick_place":
+            return PICK_PLACE_WIDTH
         if block.type != "move_all_joints":
             return BLOCK_WIDTH
         count = len(self._all_joint_names(block))
@@ -1258,6 +1271,7 @@ class ScratchBlocksWindow(ui.Window):
             "move_linear": "move_linear_block.svg",
             "move_relative": "move_linear_block.svg",
             "wave": "move_joint_block.svg",
+            "pick_place": "gripper_block.svg",
             "gripper": "gripper_block.svg",
             "repeat": "repeat_block.svg",
             "end_repeat": "repeat_block.svg",
@@ -1309,6 +1323,7 @@ class ScratchBlocksWindow(ui.Window):
                             "move_linear": "MOVE LINEAR",
                             "move_relative": "MOVE RELATIVE",
                             "wave": "WAVE",
+                            "pick_place": "PICK & PLACE",
                             "gripper": "GRIPPER",
                             "repeat": "REPEAT",
                             "end_repeat": "",
@@ -1321,8 +1336,8 @@ class ScratchBlocksWindow(ui.Window):
                     )
                     # Keep original layout widths but draw the input widgets
                     # as foreground siblings, not inside the drag-enabled block.
-                    if block.type in ("end_repeat", "stop_program", "wave"):
-                        pass  # WAVE: its fields are drawn on top in _build_wave_fields
+                    if block.type in ("end_repeat", "stop_program", "wave", "pick_place"):
+                        pass  # WAVE / PICK & PLACE: fields are drawn on top by their builders
                     elif block.type == "robot_properties":
                         pass  # Dieser Block besitzt keine Eingabefelder.
                     elif block.type in ("move_all_joints", "move_joint", "move_linear", "move_relative", "gripper"):
@@ -1477,6 +1492,8 @@ class ScratchBlocksWindow(ui.Window):
         """
         if block.type in ("robot_properties", "end_repeat", "repeat", "stop_program"):
             return
+        if block.type == "pick_place":
+            return   # Pick/Place menus and numbers: _build_pick_place_fields
         if block.type == "wave":
             # Joint menu: same dropdown as SINGLE JOINT. Numbers: _build_wave_fields.
             self._build_move_joint_inline(block, (block.x + 62) * self._zoom,
@@ -3139,6 +3156,21 @@ class ScratchBlocksWindow(ui.Window):
                     from .robot_profiles import load_gripper_profile, with_gripper
                     gripper_value = validate_gripper_init_parameters(block.value)
                     profile = with_gripper(profile, load_gripper_profile(gripper_value["profile"]))
+                elif block.type == "pick_place":
+                    if profile is None:
+                        raise ValueError("PICK & PLACE requires INIT ROBOT before it")
+                    if not profile.get("gripper"):
+                        raise ValueError("PICK & PLACE: add INIT GRIPPER before it")
+                    self._refresh_pick_place_targets(block)
+                    value = validate_pick_place_parameters(block.value)
+                    for key, label in (("pick_targets", "Pick"), ("place_targets", "Place")):
+                        if not value[key]:
+                            raise ValueError(f"PICK & PLACE: choose the {label} position in the block")
+                        if profile["name"] != "generic":
+                            expected = set(profile.get("arm_joint_names", []))
+                            if set(parse_joint_targets(value[key])) != expected:
+                                raise ValueError(f"PICK & PLACE: {label} position '{value[key.split('_')[0]]}' "
+                                                 f"was saved for other joints")
                 elif block.type in ("robot_properties", "move_all_joints", "move_joint", "move_linear", "move_relative", "gripper", "wave"):
                     if profile is None:
                         raise ValueError(f"{block.type.upper()} requires INIT ROBOT before it")
@@ -3378,6 +3410,9 @@ class ScratchBlocksWindow(ui.Window):
                     and block.value.get("position") == name:
                 block.value = self._position_value(name)
                 updated += 1
+            elif block.type == "pick_place" and name in (block.value.get("pick"), block.value.get("place")):
+                if self._refresh_pick_place_targets(block):
+                    updated += 1
         if updated:
             self._invalidate()   # the program changed: simulate again before acting on real
         self._position_name_model.set_value("")
@@ -3406,6 +3441,131 @@ class ScratchBlocksWindow(ui.Window):
         self._set_status(f"Position '{name}' deleted (blocks keep their angles)")
         if self._positions_frame is not None:
             self._positions_frame.rebuild()
+        self._refresh_canvas()
+
+    # ------------------------------------------------------------------
+    # PICK & PLACE: Pick / Place position menus + cubes / cube cm / lift cm
+    # ------------------------------------------------------------------
+    def _refresh_pick_place_targets(self, block: ProgramBlock) -> bool:
+        """Copy the current angles of the chosen saved positions into the block.
+        A deleted position keeps its last angles (like MOVE ALL). True if changed."""
+        value = dict(block.value) if isinstance(block.value, dict) else {}
+        before = (value.get("pick_targets"), value.get("place_targets"))
+        for which in ("pick", "place"):
+            name = str(value.get(which, "")).strip()
+            if name and name in self._positions:
+                value[f"{which}_targets"] = self._position_targets_text(name)
+        block.value = validate_pick_place_parameters(value)
+        return (block.value["pick_targets"], block.value["place_targets"]) != before
+
+    def _build_pick_place_fields(self, block: ProgramBlock) -> None:
+        scale = self._zoom
+        try:
+            value = validate_pick_place_parameters(block.value)
+        except (TypeError, ValueError):
+            value = validate_pick_place_parameters({})
+        height = ui.Pixel(WIDGET_HEIGHT * scale)
+        top = (block.y + WIDGET_TOP) * scale
+        caption_style = {"color": 0xFFFFFFFF, "font_size": max(7, int(10 * scale)), "margin": 0}
+        x = block.x + 6 + self._label_width(block) + 4
+        for which in ("pick", "place"):
+            with ui.Placer(offset_x=ui.Pixel(x * scale), offset_y=ui.Pixel(top),
+                           width=ui.Pixel(36 * scale), height=height, stable_size=True):
+                ui.Label(which.capitalize(), width=ui.Pixel(36 * scale), height=height,
+                         alignment=ui.Alignment.RIGHT_CENTER, opaque_for_mouse_events=False,
+                         style=caption_style)
+            name = value[which]
+            missing = bool(name) and name not in self._positions
+            text = (f"{name} (deleted)" if missing else name) if name else "position"
+            tip = (f"{which.capitalize()} position: {name}" if name else
+                   f"Choose the saved {which} position (the pose 'lift cm' above the cube)")
+            on_press = lambda px, py, button, m, b_id=block.id, w=which: \
+                self._pick_place_menu_pressed(b_id, w, button)
+            self._build_menu_field((x + 40) * scale, top, ui.Pixel(96 * scale), height,
+                                   text, tip, on_press)
+            x += 40 + 96 + 8
+        for key, caption, tip in PICK_PLACE_FIELDS:
+            caption_w = 48
+            with ui.Placer(offset_x=ui.Pixel(x * scale), offset_y=ui.Pixel(top),
+                           width=ui.Pixel(caption_w * scale), height=height, stable_size=True):
+                ui.Label(caption, width=ui.Pixel(caption_w * scale), height=height,
+                         alignment=ui.Alignment.RIGHT_CENTER, opaque_for_mouse_events=False,
+                         style=caption_style)
+            model_key = (block.id, f"pp:{key}")
+            model = self._wave_models.get(model_key)
+            if model is None:
+                model = ui.SimpleStringModel(f"{float(value[key]):g}")
+                self._wave_models[model_key] = model
+                model.add_end_edit_fn(
+                    lambda changed, b_id=block.id, k=key: self._pick_place_edited(b_id, k, changed))
+            width = ui.Pixel(38 * scale)
+            with ui.Placer(offset_x=ui.Pixel((x + caption_w + 3) * scale), offset_y=ui.Pixel(top),
+                           width=width, height=height, stable_size=True):
+                self._wave_fields[model_key] = ui.StringField(
+                    model=model, width=width, height=height, enabled=True,
+                    style={"color": 0xFF1A1A1A, "font_size": max(8, int(11 * scale)), "margin": 0},
+                    tooltip=tip + "; Enter to save",
+                    mouse_pressed_fn=lambda px, py, button, mods, b_id=block.id, k=f"pp:{key}":
+                        self._wave_field_pressed(b_id, k, button),
+                )
+            x += caption_w + 3 + 38 + 8
+
+    def _pick_place_edited(self, block_id: str, key: str, model: Any) -> None:
+        block = self._program.blocks.get(block_id)
+        if block is None or block.type != "pick_place" or self._runner.is_running:
+            return
+        try:
+            number = float(model.get_value_as_string().strip().replace(",", "."))
+            updated = dict(block.value)
+            updated[key] = number
+            block.value = validate_pick_place_parameters(updated)
+            self._set_status(f"PICK & PLACE: {key} = {number:g}")
+        except (TypeError, ValueError, OverflowError) as error:
+            model.set_value(f"{float(block.value.get(key, 0.0)):g}")   # restore the last valid value
+            self._set_status(f"PICK & PLACE: {error}")
+
+    def _pick_place_menu_pressed(self, block_id: str, which: str, button: Any) -> None:
+        if self._runner.is_running or block_id not in self._program.blocks:
+            return
+        try:
+            if int(button) not in (0, 1):
+                return
+        except (TypeError, ValueError):
+            pass
+        asyncio.ensure_future(self._show_pick_place_menu_next_frame(block_id, which))
+
+    async def _show_pick_place_menu_next_frame(self, block_id: str, which: str) -> None:
+        import omni.kit.app
+        await omni.kit.app.get_app().next_update_async()
+        block = self._program.blocks.get(block_id)
+        if block is None:
+            return
+        current = block.value.get(which) if isinstance(block.value, dict) else ""
+        self._pick_place_menu = ui.Menu(f"PICK & PLACE {which}")
+        with self._pick_place_menu:
+            if self._positions:
+                for name in sorted(self._positions):
+                    ui.MenuItem(name, checkable=True, checked=(name == current),
+                                triggered_fn=lambda b_id=block_id, w=which, n=name:
+                                    self._pick_place_position_selected(b_id, w, n))
+            else:
+                ui.MenuItem("No saved positions: Sync, then 'Save pose'", enabled=False)
+        self._pick_place_menu.show()
+
+    def _pick_place_position_selected(self, block_id: str, which: str, name: str) -> None:
+        block = self._program.blocks.get(block_id)
+        if block is None or self._runner.is_running or name not in self._positions:
+            return
+        value = dict(block.value)
+        value[which] = name
+        value[f"{which}_targets"] = self._position_targets_text(name)
+        try:
+            block.value = validate_pick_place_parameters(value)
+        except ValueError as error:
+            self._set_status(f"PICK & PLACE: {error}")
+            return
+        self._invalidate()
+        self._set_status(f"PICK & PLACE: {which} = {name}")
         self._refresh_canvas()
 
     # ------------------------------------------------------------------
