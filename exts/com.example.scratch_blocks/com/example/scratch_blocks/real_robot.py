@@ -20,7 +20,7 @@ from typing import Any, Iterable
 #   "neurapy" - NeuraPy library (neurapy_backend.py), the Windows version
 REAL_BACKEND = "ros"
 ROS_SPEED_PERCENT = 25.0        # ROS: % of the datasheet max joint speed (times REAL_OVERRIDE)
-ROS_UNSUPPORTED_BLOCKS = {"initialize_gripper", "gripper"}   # real gripper over ROS: not yet
+ROS_UNSUPPORTED_BLOCKS: set[str] = set()   # gripper: NeuraPy inside RosBackend (3 Dec 2026)
 
 REAL_ROBOT_IP = "192.168.2.13"
 REAL_SPEED_PERCENT = 50.0       # NeuraPy move_joint speed, % of max (manual p. 118)
@@ -56,8 +56,12 @@ def prepare_neurapy_import() -> None:
         # NeuraPy installed in a separate venv: set NEURAPY_SITE_PACKAGES to its
         # site-packages folder (several folders: separate with ':') before starting
         # Isaac Sim, e.g. export NEURAPY_SITE_PACKAGES=$HOME/neurapy-env/lib/python3.12/site-packages
-        for path in os.environ.get("NEURAPY_SITE_PACKAGES", "").split(os.pathsep):
-            if path and os.path.isdir(path) and path not in sys.path:
+        import glob
+        paths = [p for p in os.environ.get("NEURAPY_SITE_PACKAGES", "").split(os.pathsep) if p]
+        # default: the venv used in the lab, ~/neurapy-env (any Python 3 version)
+        paths += sorted(glob.glob(os.path.expanduser("~/neurapy-env/lib/python3*/site-packages")))
+        for path in paths:
+            if os.path.isdir(path) and path not in sys.path:
                 sys.path.append(path)
         return
 
@@ -90,6 +94,11 @@ def connect(ip: str = REAL_ROBOT_IP) -> Any:
     if REAL_BACKEND == "ros":
         from .ros_backend import RosReader
         return RosReader()
+    return connect_neurapy(ip)
+
+
+def connect_neurapy(ip: str = REAL_ROBOT_IP) -> Any:
+    """Open a NeuraPy connection. Blocks on the network: call from a worker thread."""
     prepare_neurapy_import()
     from neurapy.robot import Robot
     return Robot(socket_address=ip)
@@ -100,7 +109,7 @@ def make_backend(connection: Any, axis_names: tuple[str, ...]) -> Any:
     if REAL_BACKEND == "ros":
         from .ros_backend import RosBackend
         return RosBackend(joint_names=tuple(axis_names), speed_percent=ROS_SPEED_PERCENT,
-                          override=REAL_OVERRIDE)
+                          override=REAL_OVERRIDE, gripper_connect=connect_neurapy)
     from .neurapy_backend import NeuraPyBackend
     return NeuraPyBackend(connection, speed_percent=REAL_SPEED_PERCENT,
                           acceleration_percent=REAL_ACCEL_PERCENT, override=REAL_OVERRIDE)

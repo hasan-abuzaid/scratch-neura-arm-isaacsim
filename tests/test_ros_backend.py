@@ -71,9 +71,26 @@ try: b2.move_single_joint(0, -110.0); raise SystemExit("no error")
 except RuntimeError as e:
     assert "C++ interface" in str(e) and len(deaf.sent) == 2; print("6 not-moving detection ok:", e)
 
-# 7) gripper refused, INIT required
+# 7) INIT required
+sys.path.insert(0, str(__import__("pathlib").Path(rb.__file__).parent))
 try: rb.RosBackend().move_all_joints([0] * 6); raise SystemExit("no init check")
 except RuntimeError as e: print("7 init check ok:", e)
-try: b.gripper("open")
-except RuntimeError as e: print("7 gripper refusal ok:", e)
+
+# 8) real gripper goes over an injected NeuraPy-like robot
+class FakeNeuraPy:
+    def __init__(self): self.calls = []
+    def set_tool(self, tool_name): self.calls.append(("set_tool", tool_name)); return True
+    def release(self): self.calls.append("release"); return True
+    def grasp(self): self.calls.append("grasp"); return True
+    def stop(self): self.calls.append("stop")
+fake = FakeNeuraPy()
+rb._RosLink.get = classmethod(lambda cls: link)
+b3 = rb.RosBackend(gripper_connect=lambda: fake); b3.initialize()
+try: b3.gripper("open"); raise SystemExit("no INIT GRIPPER check")
+except RuntimeError: pass
+cfg = {"tool_name": "2FG7", "open_call": "release", "close_call": "grasp", "settle_seconds": 0.05}
+assert b3.select_gripper(cfg) == "2FG7"
+b3.gripper("close"); b3.gripper("open"); b3.finish()
+assert fake.calls == [("set_tool", "2FG7"), "grasp", "release", "stop"], fake.calls
+print("8 gripper over NeuraPy ok:", fake.calls)
 print("ALL OK")

@@ -36,7 +36,7 @@ ROS 2:    blocks UI → runner.py → RosBackend     → ROS 2 → neura_driver 
 | Real-arm commands | `neurapy_backend.py` | **new `ros_backend.py` with the same methods** |
 | Real-arm reading (Sync, live mirror) | `real_robot.connect()` → NeuraPy `Robot` | **new `RosReader` with `get_current_joint_angles()`** — `real_arm_mirror.py` unchanged |
 | Settings / safety constants | `real_robot.py` | add `REAL_BACKEND = "ros" \| "neurapy"` switch; speed % → trajectory durations |
-| Gripper on real arm | NeuraPy `set_tool` + `grasp()/release()` | later: OnRobot ROS driver (`onrobot_robot_driver` in the lab workspace) — refused in ROS mode until then |
+| Gripper on real arm | NeuraPy `set_tool` + `grasp()/release()` | **still NeuraPy**, called from inside `RosBackend` (NEURA's ROS driver has no gripper interface) |
 
 ### Method mapping
 
@@ -49,7 +49,7 @@ ROS 2:    blocks UI → runner.py → RosBackend     → ROS 2 → neura_driver 
 | `move_joint_path(points)` (MOVE LINEAR/RELATIVE) | **one goal with all points** (native in ROS, replaces `enable_blending`) |
 | `wave_single_joint(...)` | one goal with all wave points |
 | after every move | **verify arrival from `/joint_states`** (see pitfalls) |
-| `select_gripper()`, `gripper()` | not yet — raise a clear error |
+| `select_gripper()`, `gripper()` | NeuraPy connection opened at INIT GRIPPER, same calls as Windows |
 | `finish()` | nothing to close (driver keeps running) |
 
 ---
@@ -117,7 +117,14 @@ ROS 2:    blocks UI → runner.py → RosBackend     → ROS 2 → neura_driver 
   arrival verified from `/joint_states` (0.5°); if the arm hasn't arrived within the planned
   time + 3 s, it is told to hold where it is and the run stops with an error
   (with a C++-interface hint if it didn't move at all).
-- **Not in ROS mode yet:** real gripper (INIT GRIPPER / GRIPPER blocks are refused before moving).
+- **Real gripper (hybrid):** the 2FG7 is a tool on the NEURA controller and NEURA's ROS driver has
+  no gripper interface, so INIT GRIPPER / GRIPPER use NeuraPy (`set_tool`, `release()` = open,
+  `grasp()` = close) through `real_robot.connect_neurapy`. Lab-tested 3 Dec 2026 outside Isaac:
+  works while the C++ interface is active. NeuraPy is found in `~/neurapy-env` automatically
+  (or `NEURAPY_SITE_PACKAGES`). Install once:
+  `python3 -m venv ~/neurapy-env && ~/neurapy-env/bin/pip install neurapy-5.1.105-py3-none-any.whl`
+- Pure-ROS alternative for later: the lab's OnRobot ROS driver (`onrobot_robot_driver`, Touchlab,
+  ros2_control) talks to the gripper directly at 192.168.131.5:502 — needs an OnRobot Compute Box.
 - Switch back to NeuraPy: `REAL_BACKEND = "neurapy"` in `real_robot.py`.
 
 ## 5. Prototype
@@ -139,6 +146,6 @@ background with `stop_program()`. It is the reference for `ros_backend.py`.
 | 2 | `ros_backend.py`: `RosReader` + `RosBackend` (joint moves, paths, wave, verify) | ✅ reader + single joint lab-tested 3 Dec; paths/wave not yet |
 | 3 | `REAL_BACKEND` switch in `real_robot.py`; `extension.py` builds the backend from it | ✅ 3 Dec |
 | 4 | Lab test: Sync → SINGLE JOINT → MOVE ALL → REPEAT → MOVE LINEAR on the real arm | Sync ✅, SINGLE JOINT ✅ 3 Dec (Sync → Run → Act on real through ROS); rest ☐ |
-| 5 | Gripper via OnRobot ROS driver | ☐ |
+| 5 | Real gripper in ROS mode (NeuraPy inside `RosBackend`) | written + offline test; NeuraPy grasp/release with C++ active ✅ 3 Dec; from the extension ☐ |
 | 6 | MoveIt (`neura_moveit`): collision objects (table), planned moves | ☐ |
 | 7 | Decide: Isaac Sim 6.2 on Ubuntu (driver update) vs. stay on 5.1 | ☐ |

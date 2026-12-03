@@ -16,6 +16,7 @@ Lessons from the lab (2 Dec 2026) built in here:
   * joints are matched by NAME - /joint_states order is 1,3,4,5,2,6
   * the controller's "goal reached" proves nothing, so arrival is verified from /joint_states
   * if the arm doesn't arrive in time, the controller is told to hold where the arm is
+  * the real 2FG7 gripper goes over NeuraPy (NEURA's ROS driver has no gripper interface)
 """
 from __future__ import annotations
 
@@ -217,8 +218,14 @@ class RosBackend:
 
     def __init__(self, joint_names: tuple[str, ...] = DEFAULT_JOINT_NAMES,
                  speed_percent: float = 25.0, acceleration_percent: float | None = None,
-                 override: float = 1.0) -> None:
+                 override: float = 1.0, gripper_connect=None) -> None:
         self._names = tuple(joint_names)
+        # Real gripper: NEURA's ROS driver has no gripper interface, so the 2FG7 (a tool
+        # on the NEURA controller) is driven over NeuraPy. gripper_connect() opens that
+        # NeuraPy connection, only when INIT GRIPPER runs. Lab-tested 3 Dec 2026:
+        # set_tool/release/grasp work while the C++ interface is active.
+        self._gripper_connect = gripper_connect
+        self._gripper_backend = None
         self._fraction = max(0.01, min(1.0, float(speed_percent) / 100.0 * float(override)))
         self._acceleration = acceleration_percent
         self._link = _RosLink.get()
@@ -281,13 +288,31 @@ class RosBackend:
         return len(points_rad)
 
     def select_gripper(self, real_config: dict) -> str:
-        raise RuntimeError("Gripper on the real arm is not available in ROS mode yet.")
+        """INIT GRIPPER on the real arm: NeuraPy connection + set_tool (same as Windows)."""
+        if self._gripper_connect is None:
+            raise RuntimeError("Real gripper: no NeuraPy connection configured.")
+        if self._gripper_backend is None:
+            try:
+                from .neurapy_backend import NeuraPyBackend
+            except ImportError:            # loaded outside the package (offline test)
+                from neurapy_backend import NeuraPyBackend
+            self._gripper_backend = NeuraPyBackend(self._gripper_connect())
+        return self._gripper_backend.select_gripper(real_config)
 
     def gripper(self, action: str) -> float:
-        raise RuntimeError("Gripper on the real arm is not available in ROS mode yet.")
+        """Open or close the real gripper over NeuraPy; returns the seconds taken."""
+        if self._gripper_backend is None:
+            raise RuntimeError("INIT GRIPPER is required before GRIPPER on the real robot.")
+        return self._gripper_backend.gripper(action)
 
     def finish(self) -> None:
-        """Nothing to close: the ROS node is shared and the driver keeps running."""
+        """Close the NeuraPy gripper connection if one was opened. The ROS node is shared
+        and the driver keeps running, so nothing else is closed."""
+        if self._gripper_backend is not None:
+            try:
+                self._gripper_backend.finish()
+            finally:
+                self._gripper_backend = None
 
     def halt(self) -> None:
         """Stop where the arm is now (new target = current pose)."""
