@@ -13,11 +13,16 @@ What it does, over 30 camera frames:
 
 Run (camera driver running with align_depth.enable:=true; park the arm away from the mat):
     conda deactivate; source /opt/ros/humble/setup.bash
-    python3 vision/marker_check.py
+    python3 vision/marker_check.py --long 714.0 714.5
+--long: the measured distances (mm) between the red crosses 20-23 and 21-22. The mat was
+printed scaled; the tool scales the true layout and the marker size by their mean / 741 mm.
+Without --long the mat is assumed to be printed at exactly 100 %.
 Keys in the window:  r = measure again,  q = quit.
 """
+import argparse
 import json
 import os
+import sys
 from itertools import combinations
 
 import cv2
@@ -31,11 +36,23 @@ from sensor_msgs.msg import CameraInfo, Image
 COLOR = "/camera/camera/color/image_raw"
 DEPTH = "/camera/camera/aligned_depth_to_color/image_raw"
 INFO = "/camera/camera/color/camera_info"
-MARKER_M = 0.070
+NOMINAL_MARKER_M = 0.070
+NOMINAL_LONG_MM = 741.0          # red cross 20-23 and 21-22 at 100 % print scale
 FRAMES = 30
-# True marker centres on the printed mat (metres, mat frame: x across, y along, z = 0).
-MAT = {20: (0.045, 0.045), 21: (0.335, 0.045), 24: (0.045, 0.4155),
-       25: (0.335, 0.4155), 23: (0.045, 0.786), 22: (0.335, 0.786)}
+# Marker centres on the mat as designed (metres, mat frame: x across, y along, z = 0).
+NOMINAL_MAT = {20: (0.045, 0.045), 21: (0.335, 0.045), 24: (0.045, 0.4155),
+               25: (0.335, 0.4155), 23: (0.045, 0.786), 22: (0.335, 0.786)}
+SCALE = 1.0                      # print scale, set from --long in main()
+MARKER_M = NOMINAL_MARKER_M
+MAT = dict(NOMINAL_MAT)
+
+
+def set_scale(scale: float) -> None:
+    """Use the mat as it was really printed: every length times `scale`."""
+    global SCALE, MARKER_M, MAT
+    SCALE = scale
+    MARKER_M = NOMINAL_MARKER_M * scale
+    MAT = {i: (x * scale, y * scale) for i, (x, y) in NOMINAL_MAT.items()}
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calib_camera_points.json")
 
 
@@ -200,6 +217,7 @@ class MarkerCheck(Node):
                       f"jitter {np.linalg.norm(s.std(0)):.1f} mm")
             with open(OUT, "w") as f:
                 json.dump({"frame": "camera_color_optical_frame", "unit": "m", "method": "aruco_mat_pose",
+                           "print_scale": round(SCALE, 5), "mat_points_m": {str(i): list(MAT[i]) for i in sorted(MAT)},
                            "frames": FRAMES, "marker_size_m": MARKER_M,
                            "reprojection_error_px": round(float(np.mean(self.reproj)), 3),
                            "points": {str(i): pts["mat"][i].round(5).tolist() for i in sorted(pts["mat"])}}, f, indent=2)
@@ -224,7 +242,19 @@ class MarkerCheck(Node):
 
 
 def main():
-    rclpy.init()
+    parser = argparse.ArgumentParser(description="ArUco calibration mat check")
+    parser.add_argument("--long", nargs=2, type=float, metavar=("MM_20_23", "MM_21_22"),
+                        help="measured red-cross distances 20-23 and 21-22 in mm")
+    args, ros_args = parser.parse_known_args()
+    if args.long:
+        a, b = args.long
+        if abs(a - b) > 2.0:
+            print(f"WARNING: the two long sides differ by {abs(a - b):.1f} mm - the sheets are probably "
+                  f"not joined straight; a reprint at 100 % is the safer fix.")
+        set_scale((a + b) / 2 / NOMINAL_LONG_MM)
+    print(f"mat print scale {SCALE:.4f} -> marker size {MARKER_M * 1000:.2f} mm, "
+          f"20-21 = {(MAT[21][0] - MAT[20][0]) * 1000:.1f} mm, 20-23 = {(MAT[23][1] - MAT[20][1]) * 1000:.1f} mm")
+    rclpy.init(args=[sys.argv[0]] + ros_args)
     node = MarkerCheck()
     try:
         while rclpy.ok():
