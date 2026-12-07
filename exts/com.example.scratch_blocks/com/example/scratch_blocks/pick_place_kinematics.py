@@ -1,7 +1,7 @@
 """PICK & PLACE approach poses: the joint angles `lift` metres straight above a saved pose.
 
-Pick and Place are saved as the FINAL poses (gripper at the cube / where it opens).
-The block approaches them from above, so it needs the pose above each of them with
+Pick and Place are both saved at the table surface. The block approaches them from
+(cubes x cube + lift) above, so it needs the pose that high above each of them with
 the same gripper orientation. That pose is found with the same Lula IK the MOVE LINEAR
 planner uses, stepping up in 5 mm increments so the solution stays on the same arm
 configuration (no flips). Needs Isaac Sim with the simulation playing.

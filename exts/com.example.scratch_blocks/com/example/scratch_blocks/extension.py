@@ -99,11 +99,12 @@ REPEAT_COLOR = 0xFF328BC5
 END_ARM_WIDTH = 200.0
 # WAVE block: joint menu + four number fields need a wider block than BLOCK_WIDTH.
 WAVE_WIDTH = 520.0
-PICK_PLACE_WIDTH = 760.0
+PICK_PLACE_WIDTH = 860.0
 # PICK & PLACE number fields: (value key, caption, tooltip)
 PICK_PLACE_FIELDS = (("count", "cubes", "How many cubes to move (the tower at Pick, top cube first)"),
-                     ("cube_cm", "cube cm", "Cube edge length in cm: each next cube is grasped this much lower and placed this much higher"),
-                     ("lift_cm", "lift cm", "Approach height: the gripper comes down from this many cm straight above Pick/Place (cm)"))
+                     ("cube_cm", "cube cm", "Cube edge length in cm"),
+                     ("grip_cm", "grip cm", "How many cm of the cube are inside the fingers, from its top (4 cm cube, grip 2 = closes at the cube's middle)"),
+                     ("lift_cm", "lift cm", "Clearance above the full tower: the gripper comes down from cubes x cube + lift cm above Pick/Place"))
 WAVE_FIELDS = (("low", "low", "Lower end of the swing (degrees)"),
                ("high", "high", "Upper end of the swing (degrees); the wave starts here"),
                ("frequency", "Hz", "Full swings per second (simulation; the real arm uses its fixed speed)"),
@@ -3552,9 +3553,10 @@ class ScratchBlocksWindow(ui.Window):
         return (block.value["pick_targets"], block.value["place_targets"]) != before
 
     def _compute_pick_place_approach(self, block: ProgramBlock, profile: dict) -> None:
-        """Poses lift cm straight above Pick and Place (IK in the simulation). Cached in
-        the block until a position or the lift changes."""
-        from .model import pick_place_above_key
+        """Poses (cubes x cube + lift) cm straight above Pick and Place, which are both
+        saved at the table surface (IK in the simulation). Cached in the block until a
+        position, the cube count/size or the lift changes."""
+        from .model import pick_place_above_key, pick_place_approach_cm
         value = validate_pick_place_parameters(block.value)
         if not value["pick_targets"] or not value["place_targets"]:
             return                               # reported by the compile check
@@ -3569,15 +3571,17 @@ class ScratchBlocksWindow(ui.Window):
         from .robot_init import initialize_robot
         init = next(b for b in self._program.execution_blocks() if b.type == "initialize_robot")
         robot = initialize_robot(validate_initialize_parameters(init.value)["robot_path"])
-        lift = value["lift_cm"] / 100.0
+        height_cm = pick_place_approach_cm(value)
+        lift = height_cm / 100.0
         try:
             value["pick_above_targets"] = above_pose_targets(robot, profile, value["pick_targets"], lift)
             value["place_above_targets"] = above_pose_targets(robot, profile, value["place_targets"], lift)
         except Exception as error:
-            raise ValueError(f"PICK & PLACE: cannot go {value['lift_cm']:g} cm straight up from "
+            raise ValueError(f"PICK & PLACE: cannot go {height_cm:g} cm straight up from "
                              f"Pick/Place: {error}") from error
         value["above_for"] = key
         block.value = validate_pick_place_parameters(value)
+        print(f"[Scratch Blocks][pick&place] approach height {height_cm:g} cm above the surface")
         print(f"[Scratch Blocks][pick&place] above Pick:  {value['pick_above_targets']}")
         print(f"[Scratch Blocks][pick&place] above Place: {value['place_above_targets']}")
 
@@ -3601,9 +3605,9 @@ class ScratchBlocksWindow(ui.Window):
             missing = bool(name) and name not in self._positions
             text = (f"{name} (deleted)" if missing else name) if name else "position"
             tip = (f"{which.capitalize()} position: {name}" if name else
-                   ("Choose the saved Pick position: gripper AT the top cube, where it closes"
+                   ("Choose the saved Pick position: gripper tip AT THE TABLE SURFACE where the tower stands"
                     if which == "pick" else
-                    "Choose the saved Place position: gripper where it opens the first cube"))
+                    "Choose the saved Place position: gripper tip AT THE TABLE SURFACE where the new tower goes"))
             on_press = lambda px, py, button, m, b_id=block.id, w=which: \
                 self._pick_place_menu_pressed(b_id, w, button)
             self._build_menu_field((x + 40) * scale, top, ui.Pixel(96 * scale), height,
