@@ -1,0 +1,14 @@
+{
+  "description": "Gripper tip touching the red cross of each calibration-mat marker, 7 Dec 2026. Flange pose read with: ros2 run tf2_ros tf2_echo lara8_root_link lara8_flange. Gripper: OnRobot 2FG7, fingers mounted flipped, touch point = centre between the fingertips, measured flange face -> fingertip bottom = 144 mm.",
+  "base_frame": "lara8_root_link",
+  "flange_frame": "lara8_flange",
+  "tool_length_m": 0.144,
+  "touches": {
+    "20": {"flange_xyz": [-0.460, -0.919, 0.136], "flange_z_axis": [-0.001, -0.001, -1.000]},
+    "21": {"flange_xyz": [-0.467, -0.644, 0.134], "flange_z_axis": [0.010, -0.006, -1.000]},
+    "22": {"flange_xyz": [0.231, -0.639, 0.133], "flange_z_axis": [0.001, -0.004, -1.000]},
+    "23": {"flange_xyz": [0.239, -0.911, 0.136], "flange_z_axis": [0.000, -0.002, -1.000]},
+    "24": {"flange_xyz": [-0.110, -0.914, 0.136], "flange_z_axis": [-0.001, -0.009, -1.000]},
+    "25": {"flange_xyz": [-0.114, -0.643, 0.133], "flange_z_axis": [-0.003, -0.013, -1.000]}
+  }
+}
